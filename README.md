@@ -272,3 +272,17 @@ demo/     Vite + React demo (LiveObject project card, cursors, approval workflow
 Configuration (environment variables): `PORT` (1234), `DB_PATH`, `AUTH_SECRET`, `ALLOWED_ORIGINS`
 (browser origins allowed to call `/api/auth`; default is the Vite dev origin).
 Demo build-time: `VITE_COLLAB_HTTP_URL`, `VITE_COLLAB_WS_URL`.
+
+To change them, copy the examples and edit (both copies are git-ignored):
+
+```powershell
+Copy-Item server/.env.example server/.env
+```
+
+```powershell
+Copy-Item demo/.env.example demo/.env
+```
+
+The server's `dev` and `start` scripts load `server/.env` if it exists (Node `--env-file-if-exists`,
+which prints a one-line notice when the file is missing). Vite loads `demo/.env` itself. Real environment
+variables override both files. Tests ignore `server/.env`.
