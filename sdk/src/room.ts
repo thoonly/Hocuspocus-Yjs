@@ -12,6 +12,15 @@ import {
   type TokenSession,
   type UserInfo,
 } from "./protocol.ts";
+import {
+  type LiveObject,
+  type LsonObject,
+  type ToImmutable,
+  _observeStorage,
+  _setWriteGuard,
+  _storageRoot,
+  cloneLson,
+} from "./live.ts";
 import { type RebindableStore, createYStore } from "./store.ts";
 import { decodeSession } from "./token.ts";
 
@@ -46,7 +55,12 @@ export interface RoomEvent<E> {
   event: E;
 }
 
-export interface MutationContext<P> {
+/** Name of the top-level Y.Map that holds the LiveObject storage root. */
+export const STORAGE_ROOT = "storage";
+
+export interface MutationContext<P, S extends LsonObject = LsonObject> {
+  /** The storage root (Liveblocks-style). Throws if storage has not loaded yet. */
+  storage: LiveObject<S>;
   doc: Y.Doc;
   getArray<T = unknown>(name: string): Y.Array<T>;
   getMap<T = unknown>(name: string): Y.Map<T>;
@@ -69,11 +83,17 @@ export class CommandError extends Error {
   }
 }
 
-export interface RoomOptions<P> {
+export interface RoomOptions<P, S extends LsonObject = LsonObject> {
   id: string;
   url: string;
   auth: (room: string) => Promise<{ token: string }>;
   initialPresence: P;
+  /**
+   * Keys missing from storage after the first sync are set to these values (by a
+   * user who can write). Existing keys are never overwritten. A function is called
+   * each time; an object is deep-cloned each time.
+   */
+  initialStorage?: S | (() => S);
   WebSocketPolyfill?: unknown;
 }
 
@@ -81,7 +101,11 @@ type Listener = () => void;
 
 const COMMAND_TIMEOUT_MS = 10_000;
 
-export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
+export class Room<
+  P extends JsonObject = JsonObject,
+  S extends LsonObject = LsonObject,
+  E extends Json = Json,
+> {
   readonly id: string;
   /**
    * Escape hatch: the raw Yjs document (use for Tiptap, Monaco, etc.).
@@ -93,7 +117,8 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
   /** Escape hatch: the raw Hocuspocus provider (its `awareness` is the presence channel). Replaced on reset. */
   provider!: HocuspocusProvider;
 
-  private readonly opts: RoomOptions<P>;
+  private readonly opts: RoomOptions<P, S>;
+  private storageRoot!: LiveObject<S>;
   private startPresence: P;
   private session: TokenSession | null = null;
   private authError: string | null = null;
@@ -109,6 +134,7 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
   private readonly statusListeners = new Set<Listener>();
   private readonly presenceListeners = new Set<Listener>();
   private readonly resetListeners = new Set<Listener>();
+  private readonly storageListeners = new Set<Listener>();
   private readonly rejectionListeners = new Set<(e: { reason: string }) => void>();
   private readonly eventListeners = new Set<(e: RoomEvent<E>) => void>();
   private readonly stores = new Map<string, RebindableStore<any>>();
@@ -117,7 +143,7 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
     { resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
 
-  constructor(opts: RoomOptions<P>) {
+  constructor(opts: RoomOptions<P, S>) {
     this.opts = opts;
     this.id = opts.id;
     this.startPresence = opts.initialPresence;
@@ -128,6 +154,14 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
   private connect() {
     this.doc = new Y.Doc();
     const opts = this.opts;
+
+    const root = this.doc.getMap<unknown>(STORAGE_ROOT);
+    this.storageRoot = _storageRoot<S>(root);
+    // Writes through Live structures (even outside `mutate`) are refused for viewers.
+    _setWriteGuard(this.doc, () => {
+      if (!this.canWrite) throw new ReadOnlyError();
+    });
+    _observeStorage(root, () => this.emitStorage());
 
     const provider = new HocuspocusProvider({
       url: opts.url,
@@ -161,7 +195,11 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
 
     provider.on("status", () => this.emitStatus());
     provider.on("synced", ({ state }: { state: boolean }) => {
-      if (state) this.hasSynced = true;
+      if (state && !this.hasSynced) {
+        this.hasSynced = true;
+        this.initStorage();
+        this.emitStorage();
+      }
       this.emitStatus();
     });
     provider.on("authenticated", () => {
@@ -287,11 +325,15 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
    * The server may still reject the change if it breaks the room's rules
    * (see `subscribeRejections`); the room then resets to the server's state.
    */
-  mutate<R>(fn: (ctx: MutationContext<P>) => R): R {
+  mutate<R>(fn: (ctx: MutationContext<P, S>) => R): R {
     if (!this.canWrite) throw new ReadOnlyError();
+    const room = this;
     return this.doc.transact(
       () =>
         fn({
+          get storage() {
+            return room.requireStorage();
+          },
           doc: this.doc,
           getArray: (name) => this.doc.getArray(name),
           getMap: (name) => this.doc.getMap(name),
@@ -300,6 +342,58 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
         }),
       this,
     ) as R;
+  }
+
+  // ------------------------------------------------------ Live storage
+
+  /**
+   * Immutable snapshot of the whole storage tree, or `null` until the first sync.
+   * The same object is returned until something changes, and unchanged subtrees
+   * keep their identity across changes (good for React memoisation).
+   */
+  getStorageSnapshot = (): ToImmutable<LiveObject<S>> | null =>
+    this.hasSynced ? this.storageRoot.toImmutable() : null;
+
+  subscribeStorage = (listener: Listener) => subscribe(this.storageListeners, listener);
+
+  /** The storage root once loaded. Replaced after a reset (see `subscribeReset`). */
+  getStorage = (): Promise<{ root: LiveObject<S> }> =>
+    new Promise((resolve) => {
+      if (this.hasSynced) return resolve({ root: this.storageRoot });
+      const off = this.subscribeStorage(() => {
+        if (!this.hasSynced) return;
+        off();
+        resolve({ root: this.storageRoot });
+      });
+    });
+
+  private requireStorage(): LiveObject<S> {
+    // Writing before the first sync could replace whole subtrees that already
+    // exist on the server (last writer wins on the same key), so refuse it.
+    if (!this.hasSynced) throw new Error("Storage has not loaded yet");
+    return this.storageRoot;
+  }
+
+  private initStorage() {
+    const init = this.opts.initialStorage;
+    if (!init || !this.canWrite) return;
+    const values =
+      typeof init === "function"
+        ? init()
+        : (Object.fromEntries(
+            Object.entries(init).map(([k, v]) => [k, v === undefined ? v : cloneLson(v)]),
+          ) as S);
+    const root = this.storageRoot as LiveObject<LsonObject>;
+    const missing = Object.entries(values).filter(([k, v]) => v !== undefined && root.get(k) === undefined);
+    if (missing.length === 0) return;
+    this.doc.transact(() => {
+      for (const [k, v] of missing) root.set(k, v);
+    }, this);
+  }
+
+  private emitStorage() {
+    if (this.destroyed) return;
+    this.storageListeners.forEach((l) => l());
   }
 
   // -------------------------------------------------------------- commands
@@ -396,6 +490,7 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
     this.stores.forEach((s) => s.rebind());
     this.rebuildPresence();
     this.emitStatus();
+    this.emitStorage();
     this.resetListeners.forEach((l) => l());
     this.rejectionListeners.forEach((l) => l({ reason }));
   }
@@ -411,6 +506,7 @@ export class Room<P extends JsonObject = JsonObject, E extends Json = Json> {
     this.statusListeners.clear();
     this.presenceListeners.clear();
     this.resetListeners.clear();
+    this.storageListeners.clear();
     this.rejectionListeners.clear();
     this.eventListeners.clear();
     this.stores.clear();

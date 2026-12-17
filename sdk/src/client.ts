@@ -1,3 +1,4 @@
+import type { LsonObject } from "./live.ts";
 import type { Json, JsonObject } from "./protocol.ts";
 import { Room } from "./room.ts";
 
@@ -13,8 +14,10 @@ export interface ClientOptions {
   WebSocketPolyfill?: unknown;
 }
 
-export interface EnterRoomOptions<P> {
+export interface EnterRoomOptions<P, S extends LsonObject = LsonObject> {
   initialPresence: P;
+  /** See `RoomOptions.initialStorage`. Used by whoever enters the room first in this client. */
+  initialStorage?: S | (() => S);
 }
 
 export interface Client {
@@ -22,17 +25,21 @@ export interface Client {
    * Join a room. Entering the same room id again shares one connection;
    * call `leave()` once per `enterRoom()`.
    */
-  enterRoom<P extends JsonObject = JsonObject, E extends Json = Json>(
+  enterRoom<
+    P extends JsonObject = JsonObject,
+    S extends LsonObject = LsonObject,
+    E extends Json = Json,
+  >(
     id: string,
-    options: EnterRoomOptions<P>,
-  ): { room: Room<P, E>; leave: () => void };
+    options: EnterRoomOptions<P, S>,
+  ): { room: Room<P, S, E>; leave: () => void };
 }
 
 export function createClient(options: ClientOptions): Client {
-  const rooms = new Map<string, { room: Room<any, any>; refs: number }>();
+  const rooms = new Map<string, { room: Room<any, any, any>; refs: number }>();
 
   return {
-    enterRoom(id, { initialPresence }) {
+    enterRoom(id, { initialPresence, initialStorage }) {
       let entry = rooms.get(id);
       if (!entry) {
         entry = {
@@ -42,6 +49,7 @@ export function createClient(options: ClientOptions): Client {
             url: options.url,
             auth: options.authEndpoint,
             initialPresence,
+            initialStorage,
             WebSocketPolyfill: options.WebSocketPolyfill,
           }),
         };

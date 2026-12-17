@@ -1,10 +1,11 @@
 import { Cursors } from "./components/Cursors.tsx";
 import { Header } from "./components/Header.tsx";
 import { NotesEditor } from "./components/NotesEditor.tsx";
+import { ProjectCard } from "./components/ProjectCard.tsx";
 import { Reactions } from "./components/Reactions.tsx";
 import { Todos } from "./components/Todos.tsx";
 import { ToastProvider, useToast } from "./components/Toasts.tsx";
-import { ROOM_ID, RoomProvider, useRejectionListener, useRoom, useStatus } from "./collab.ts";
+import { ROOM_ID, RoomProvider, initialStorage, useRejectionListener, useRoom, useStatus } from "./collab.ts";
 
 export function App() {
   return (
@@ -13,6 +14,7 @@ export function App() {
       <RoomProvider
         id={ROOM_ID}
         initialPresence={{ cursor: null }}
+        initialStorage={initialStorage}
         fallback={<p className="center muted">Entering room…</p>}
       >
         <Room />
@@ -42,6 +44,15 @@ function Room() {
         </div>
       ) : (
         <main className="grid">
+          <section className="card wide">
+            <h2>Project (LiveObject)</h2>
+            <p className="muted small">
+              Storage: a <code>LiveObject</code> with a <code>LiveList</code> of tags and a{" "}
+              <code>LiveMap</code> of stars. Each field merges on its own; read with{" "}
+              <code>useStorage(selector)</code>.
+            </p>
+            <ProjectCard />
+          </section>
           <section className="card">
             <h2>Shared to-do list</h2>
             <p className="muted small">

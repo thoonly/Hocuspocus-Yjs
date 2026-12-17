@@ -9,6 +9,9 @@ import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import * as Y from "yjs";
 import {
+  LiveList,
+  LiveMap,
+  LiveObject,
   ReadOnlyError,
   type Room,
   type RoomEvent,
@@ -18,7 +21,19 @@ import { createCollabServer } from "../src/server.ts";
 
 type Presence = { cursor: { x: number; y: number } | null };
 type Events = { type: "reaction"; emoji: string } | { type: "blob"; data: string };
-type TestRoom = Room<Presence, Events>;
+type Settings = LiveObject<{
+  title: string;
+  theme: string;
+  tags: LiveList<string>;
+  meta: LiveObject<{ owner: string }>;
+}>;
+type Card = LiveObject<{ id: string; label: string; checks: LiveList<string> }>;
+type Storage = {
+  settings?: Settings;
+  cards?: LiveList<Card>;
+  scores?: LiveMap<string, number>;
+};
+type TestRoom = Room<Presence, Storage, Events>;
 type Todo = {
   id: string;
   text: string;
@@ -59,13 +74,15 @@ function join(
   user: string,
   roomId: string,
   authEndpoint?: (room: string) => Promise<{ token: string }>,
+  initialStorage?: () => Storage,
 ): TestRoom {
   const client = createClient({
     url: wsUrl,
     authEndpoint: authEndpoint ?? ((room) => fetchToken(room, user)),
   });
-  const { room, leave } = client.enterRoom<Presence, Events>(roomId, {
+  const { room, leave } = client.enterRoom<Presence, Storage, Events>(roomId, {
     initialPresence: { cursor: null },
+    initialStorage,
   });
   cleanups.push(leave);
   return room;
@@ -655,5 +672,220 @@ describe("server-side rules: guard on direct document writes", () => {
     await recovered(bob, gen);
     assert.equal(todosOf(alice).length, 0);
     assert.equal(todosOf(bob).length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Liveblocks-style storage: LiveObject / LiveList / LiveMap (sdk/src/live.ts)
+// ---------------------------------------------------------------------------
+
+const initial = (): Storage => ({
+  settings: new LiveObject({
+    title: "Plan",
+    theme: "light",
+    tags: new LiveList(["a"]),
+    meta: new LiveObject({ owner: "alice" }),
+  }),
+  cards: new LiveList<Card>([]),
+  scores: new LiveMap<string, number>(),
+});
+const snap = (r: TestRoom) => r.getStorageSnapshot();
+const card = (id: string, label: string) => new LiveObject({ id, label, checks: new LiveList<string>([]) });
+
+describe("live storage (LiveObject / LiveList / LiveMap)", () => {
+  it("syncs a nested tree, and unchanged parts keep their identity in snapshots", async () => {
+    const alice = join("alice", "demo-live-tree", undefined, initial);
+    const bob = join("bob", "demo-live-tree");
+    await Promise.all([synced(alice), synced(bob)]);
+    await waitFor("bob sees the initial tree", () => snap(bob)?.settings?.title === "Plan");
+    assert.deepEqual(snap(bob)!.settings!.tags, ["a"]);
+    assert.equal(snap(bob)!.settings!.meta.owner, "alice");
+
+    const before = snap(alice)!;
+    assert.equal(snap(alice), before, "same snapshot object while nothing changes");
+    assert.ok(Object.isFrozen(before.settings), "snapshots are read-only");
+
+    bob.mutate(({ storage }) => storage.get("settings")!.get("tags").push("b"));
+    await waitFor("alice sees the push", () => snap(alice)!.settings!.tags.length === 2);
+
+    const after = snap(alice)!;
+    assert.deepEqual(after.settings!.tags, ["a", "b"]);
+    assert.notEqual(after.settings, before.settings, "changed branch is a new object");
+    assert.equal(after.settings!.meta, before.settings!.meta, "untouched sibling is reused");
+    assert.equal(after.cards, before.cards, "untouched top-level key is reused");
+  });
+
+  it("merges concurrent edits: different keys of one LiveObject, and pushes to one LiveList", async () => {
+    const alice = join("alice", "demo-live-merge", undefined, initial);
+    const bob = join("bob", "demo-live-merge");
+    await Promise.all([synced(alice), synced(bob)]);
+    await waitFor("bob has storage", () => snap(bob)?.settings !== undefined);
+
+    // Both write in the same tick, before either sees the other's change.
+    alice.mutate(({ storage }) => {
+      storage.get("settings")!.set("title", "Alice's title");
+      storage.get("cards")!.push(card("a1", "from alice"));
+    });
+    bob.mutate(({ storage }) => {
+      storage.get("settings")!.set("theme", "dark");
+      storage.get("cards")!.push(card("b1", "from bob"));
+    });
+
+    const converged = (r: TestRoom) =>
+      snap(r)!.settings!.title === "Alice's title" &&
+      snap(r)!.settings!.theme === "dark" &&
+      snap(r)!.cards!.length === 2;
+    await waitFor("both converge with both edits", () => converged(alice) && converged(bob));
+    assert.deepEqual(
+      snap(alice)!.cards!.map((c) => c.id),
+      snap(bob)!.cards!.map((c) => c.id),
+      "same order everywhere",
+    );
+  });
+
+  it("initialStorage only fills missing keys and never overwrites existing data", async () => {
+    const alice = join("alice", "demo-live-init", undefined, () => ({
+      settings: new LiveObject({
+        title: "First",
+        theme: "light",
+        tags: new LiveList<string>([]),
+        meta: new LiveObject({ owner: "alice" }),
+      }),
+    }));
+    await synced(alice);
+    await waitFor("alice initialised", () => snap(alice)?.settings?.title === "First");
+
+    const bob = join("bob", "demo-live-init", undefined, () => ({
+      settings: new LiveObject({
+        title: "Second",
+        theme: "dark",
+        tags: new LiveList<string>([]),
+        meta: new LiveObject({ owner: "bob" }),
+      }),
+      scores: new LiveMap([["bob", 1]]),
+    }));
+    await synced(bob);
+    await waitFor("alice sees bob's extra key", () => snap(alice)?.scores?.get("bob") === 1);
+    assert.equal(snap(bob)!.settings!.title, "First");
+    assert.equal(snap(bob)!.settings!.meta.owner, "alice");
+  });
+
+  it("keeps a LiveMap a LiveMap across clients, with Map snapshots", async () => {
+    const alice = join("alice", "demo-live-map", undefined, initial);
+    const bob = join("bob", "demo-live-map");
+    await Promise.all([synced(alice), synced(bob)]);
+    alice.mutate(({ storage }) => {
+      const scores = storage.get("scores")!;
+      scores.set("alice", 3);
+      scores.set("bob", 5);
+    });
+    await waitFor("bob sees scores", () => snap(bob)?.scores?.size === 2);
+
+    const { root } = await bob.getStorage();
+    const scores = root.get("scores")!;
+    assert.ok(scores instanceof LiveMap);
+    assert.deepEqual(scores.keys().sort(), ["alice", "bob"], "the internal marker never shows");
+    assert.ok(snap(bob)!.scores instanceof Map);
+
+    bob.mutate(() => scores.delete("alice"));
+    await waitFor("alice sees the delete", () => snap(alice)!.scores!.size === 1);
+    assert.equal(snap(alice)!.scores!.get("bob"), 5);
+  });
+
+  it("moves list items with their nested contents", async () => {
+    const alice = join("alice", "demo-live-move", undefined, initial);
+    const bob = join("bob", "demo-live-move");
+    await Promise.all([synced(alice), synced(bob)]);
+    alice.mutate(({ storage }) => {
+      const cards = storage.get("cards")!;
+      cards.push(card("1", "one"));
+      cards.push(card("2", "two"));
+      cards.push(card("3", "three"));
+      cards.get(0)!.get("checks").push("nested ok");
+    });
+    await waitFor("bob has 3 cards", () => snap(bob)?.cards?.length === 3);
+
+    bob.mutate(({ storage }) => storage.get("cards")!.move(0, 2));
+    await waitFor("alice sees the move", () => snap(alice)!.cards!.map((c) => c.id).join() === "2,3,1");
+    assert.deepEqual(snap(alice)!.cards![2]!.checks, ["nested ok"]);
+    assert.equal(snap(alice)!.cards![2]!.label, "one");
+
+    // The moved item is still a live, editable structure, not a frozen copy.
+    const { root } = await alice.getStorage();
+    const moved = root.get("cards")!.get(2)!;
+    assert.ok(moved instanceof LiveObject);
+    alice.mutate(() => moved.get("checks").push("still live"));
+    await waitFor("bob sees edit to moved item", () => snap(bob)!.cards![2]!.checks.length === 2);
+  });
+
+  it("refuses writes from viewers, even outside mutate()", async () => {
+    const alice = join("alice", "demo-live-viewer", undefined, initial);
+    const carol = join("carol", "demo-live-viewer", undefined, initial);
+    await Promise.all([synced(alice), synced(carol)]);
+    await waitFor("carol has storage", () => snap(carol)?.settings?.title === "Plan");
+
+    const { root } = await carol.getStorage();
+    assert.throws(() => root.get("settings")!.set("title", "hacked"), ReadOnlyError);
+    assert.throws(() => root.get("cards")!.push(card("x", "x")), ReadOnlyError);
+    assert.throws(() => carol.mutate(({ storage }) => storage.get("settings")!.set("title", "hacked")), ReadOnlyError);
+    assert.equal(snap(carol)!.settings!.title, "Plan");
+    assert.equal(snap(carol)!.cards!.length, 0);
+  });
+
+  it("rejects invalid values before changing anything", async () => {
+    const alice = join("alice", "demo-live-invalid", undefined, initial);
+    await synced(alice);
+    await waitFor("storage", () => snap(alice)?.cards !== undefined);
+    const { root } = await alice.getStorage();
+    const cards = root.get("cards")!;
+    const settings = root.get("settings")!;
+
+    // The same Live structure can't be inserted twice (Yjs can't move a type).
+    assert.throws(() => cards.push(settings as unknown as Card), /already in storage.*clone/);
+    // undefined, NaN, Live-inside-JSON and class instances are refused.
+    assert.throws(() => settings.set("title", NaN as unknown as string), /not valid JSON/);
+    assert.throws(
+      () => cards.push(new LiveObject({ id: "x", label: { bad: new LiveList([]) } as any, checks: new LiveList<string>([]) })),
+      /can't sit inside a plain JSON value/,
+    );
+    assert.throws(() => settings.set("title", new Date() as unknown as string), /can't be stored/);
+    // A bad value deep inside a new tree: nothing from that tree is written.
+    const bad = new LiveObject({ id: "y", label: "ok", checks: new LiveList<string>(["fine", undefined as unknown as string]) });
+    assert.throws(() => cards.push(bad), /undefined can't be stored/);
+    assert.equal(cards.length, 0);
+    assert.equal(bad.get("label"), "ok", "the rejected tree is still usable (detached)");
+
+    // clone() is the way to copy.
+    cards.push(card("c", "copy me"));
+    cards.push(cards.get(0)!.clone());
+    await waitFor("two cards", () => snap(alice)!.cards!.length === 2);
+    assert.deepEqual(snap(alice)!.cards![1], snap(alice)!.cards![0]);
+  });
+
+  it("detached structures are readable and clones are independent", () => {
+    const original = new LiveObject({ n: 1, list: new LiveList([new LiveObject({ x: 1 })]) });
+    const copy = original.clone();
+    copy.get("list").get(0)!.set("x", 2);
+    copy.set("n", 5);
+    assert.deepEqual(original.toImmutable(), { n: 1, list: [{ x: 1 }] });
+    assert.deepEqual(copy.toImmutable(), { n: 5, list: [{ x: 2 }] });
+  });
+
+  it("storage keeps working after a rule-violation reset", async () => {
+    const alice = join("alice", "demo-live-reset", undefined, initial);
+    const bob = join("bob", "demo-live-reset", undefined, initial);
+    await Promise.all([synced(alice), synced(bob)]);
+    await waitFor("bob has storage", () => snap(bob)?.settings?.title === "Plan");
+
+    let notified = 0;
+    bob.subscribeStorage(() => notified++);
+    const gen = bob.getGeneration();
+    rawTodos(bob).push([rawMap({ id: "x", text: "forged", done: false, status: "approved" })]);
+    await recovered(bob, gen);
+    assert.ok(notified > 0, "storage subscribers hear about the reset");
+    assert.equal(snap(bob)!.settings!.title, "Plan", "the new document has the server's storage");
+
+    bob.mutate(({ storage }) => storage.get("settings")!.set("title", "After reset"));
+    await waitFor("alice sees post-reset storage edit", () => snap(alice)!.settings!.title === "After reset");
   });
 });

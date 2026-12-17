@@ -11,6 +11,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { Client } from "./client.ts";
+import type { LiveObject, LsonObject, ToImmutable } from "./live.ts";
 import type { Json, JsonObject } from "./protocol.ts";
 import type {
   MutationContext,
@@ -21,10 +22,15 @@ import type {
   Self,
 } from "./room.ts";
 
-export interface RoomProviderProps<P> {
+export interface RoomProviderProps<P, S extends LsonObject = LsonObject> {
   id: string;
   /** Read once when the room is entered. */
   initialPresence: P;
+  /**
+   * Keys missing from storage after the first sync get these values. Existing keys
+   * are never overwritten. Prefer a function: `initialStorage={() => ({ ... })}`.
+   */
+  initialStorage?: S | (() => S);
   /** Rendered until the room object exists (one tick). */
   fallback?: ReactNode;
   children?: ReactNode;
@@ -34,27 +40,34 @@ export interface RoomProviderProps<P> {
  * Same shape as Liveblocks' `createRoomContext`: call it once with your
  * client and export the hooks.
  *
- *   export const { RoomProvider, useOthers, ... } = createRoomContext<Presence, Events>(client);
+ *   export const { RoomProvider, useOthers, ... } = createRoomContext<Presence, Storage, Events>(client);
  */
 export function createRoomContext<
   P extends JsonObject = JsonObject,
+  S extends LsonObject = LsonObject,
   E extends Json = Json,
 >(client: Client) {
-  const RoomContext = createContext<Room<P, E> | null>(null);
+  type R = Room<P, S, E>;
+  type Root = ToImmutable<LiveObject<S>>;
+  const RoomContext = createContext<R | null>(null);
 
   function RoomProvider({
     id,
     initialPresence,
+    initialStorage,
     fallback = null,
     children,
-  }: RoomProviderProps<P>) {
-    const [room, setRoom] = useState<Room<P, E> | null>(null);
+  }: RoomProviderProps<P, S>) {
+    const [room, setRoom] = useState<R | null>(null);
     const presenceRef = useRef(initialPresence);
     presenceRef.current = initialPresence;
+    const storageRef = useRef(initialStorage);
+    storageRef.current = initialStorage;
 
     useEffect(() => {
-      const entered = client.enterRoom<P, E>(id, {
+      const entered = client.enterRoom<P, S, E>(id, {
         initialPresence: presenceRef.current,
+        initialStorage: storageRef.current,
       });
       setRoom(entered.room);
       return () => {
@@ -78,7 +91,7 @@ export function createRoomContext<
     );
   }
 
-  function useRoom(): Room<P, E> {
+  function useRoom(): R {
     const room = useContext(RoomContext);
     if (!room) throw new Error("Room hooks must be used inside <RoomProvider>");
     return room;
@@ -132,13 +145,40 @@ export function createRoomContext<
   }
 
   /**
+   * Liveblocks-style: select from an immutable snapshot of storage. `null` until
+   * storage has loaded. Re-renders only when the selected value changes
+   * (`Object.is`, or pass `shallow` for selectors that build new arrays/objects).
+   *
+   *   const title = useStorage((root) => root.settings.title);
+   */
+  function useStorage<T>(
+    selector: (root: Root) => T,
+    isEqual: (a: T, b: T) => boolean = Object.is,
+  ): T | null {
+    const room = useRoom();
+    const cache = useRef<{ root: Root | null; selector: unknown; value: T | null } | null>(null);
+    const getSnapshot = (): T | null => {
+      const root = room.getStorageSnapshot();
+      const last = cache.current;
+      if (last && last.root === root && last.selector === selector) return last.value;
+      const next = root === null ? null : selector(root);
+      const value =
+        last && last.value !== null && next !== null && isEqual(last.value, next) ? last.value : next;
+      cache.current = { root, selector, value };
+      return value;
+    };
+    return useSyncExternalStore(room.subscribeStorage, getSnapshot, getSnapshot);
+  }
+
+  /**
    * Returns a function that runs `callback` as one Yjs transaction.
+   * `ctx.storage` is the LiveObject storage root.
    * Throws `ReadOnlyError` when the user only has `room:read`.
    */
-  function useMutation<A extends unknown[], R>(
-    callback: (ctx: MutationContext<P>, ...args: A) => R,
+  function useMutation<A extends unknown[], Ret>(
+    callback: (ctx: MutationContext<P, S>, ...args: A) => Ret,
     deps: readonly unknown[],
-  ): (...args: A) => R {
+  ): (...args: A) => Ret {
     const room = useRoom();
     // `deps` is caller-provided, like React's own useCallback.
     return useCallback(
@@ -187,6 +227,7 @@ export function createRoomContext<
     useOthers,
     useMyPresence,
     useUpdateMyPresence,
+    useStorage,
     useStorageArray,
     useStorageMap,
     useMutation,

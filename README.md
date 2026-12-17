@@ -19,7 +19,7 @@ Needs Node 22+ (tested on 24).
 ```powershell
 npm install
 npm run dev        # server on :1234, demo on http://localhost:5173
-npm test           # 32 end-to-end tests (real server, temp SQLite file)
+npm test           # 41 end-to-end tests (real server, temp SQLite file)
 npm run typecheck
 ```
 
@@ -44,7 +44,8 @@ server rejects it, nobody else sees it, and Bob's copy resets to the server's st
 | Room | A Hocuspocus document; room id = document name | |
 | `authEndpoint` + access tokens | `POST /api/auth` returns a room-scoped HS256 JWT (permissions and roles). Hocuspocus `onAuthenticate` verifies it and maps `room:read` to a read-only connection | `server/src/http.ts`, `auth.ts`, `realtime.ts` |
 | Presence (`useMyPresence`, `useOthers`, `useSelf`) | Yjs awareness. The server overwrites `user` with the verified identity | `sdk/src/room.ts`, `server/src/realtime.ts` |
-| Storage (`LiveList` / `LiveMap`, `useStorage`, `useMutation`) | Top-level `Y.Array` / `Y.Map` by name; `useStorageArray`, `useStorageMap`, `useMutation` | `sdk/src/react.ts` |
+| Storage (`LiveObject` / `LiveList` / `LiveMap`, `initialStorage`, `useStorage(selector)`, `useMutation(({ storage }) => …)`) | Same names and shapes, built on `Y.Map` / `Y.Array` under one top-level `Y.Map` named `storage`. See [Live storage](#live-storage) | `sdk/src/live.ts`, `room.ts`, `react.ts` |
+| (lower level) | Top-level `Y.Array` / `Y.Map` by name: `useStorageArray`, `useStorageMap`. The to-do list uses these | `sdk/src/react.ts` |
 | Broadcast events (`useBroadcastEvent`, `useEventListener`) | Hocuspocus stateless messages. The server re-broadcasts with the verified sender and skips the sender | `server/src/realtime.ts` |
 | Liveblocks Yjs / text editor | The same `Y.Doc`. Tiptap runs on `room.doc` + `room.provider` | `demo/src/components/NotesEditor.tsx` |
 | Persistence | `@hocuspocus/extension-sqlite` (one Yjs binary blob per room) | `server/src/server.ts` |
@@ -55,8 +56,12 @@ server rejects it, nobody else sees it, and Bob's copy resets to the server's st
 
 ```ts
 // collab.ts
-export const { RoomProvider, useOthers, useStorageArray, useMutation, useCommand, ... } =
-  createRoomContext<Presence, Events>(
+type Storage = {
+  project: LiveObject<{ name: string; tags: LiveList<string>; starredBy: LiveMap<string, boolean> }>;
+};
+
+export const { RoomProvider, useStorage, useMutation, useOthers, useCommand, ... } =
+  createRoomContext<Presence, Storage, Events>(   // same generic order as Liveblocks
     createClient({
       url: "ws://localhost:1234",
       // Call YOUR backend, return { token }. Runs on every (re)connect.
@@ -66,10 +71,17 @@ export const { RoomProvider, useOthers, useStorageArray, useMutation, useCommand
 ```
 
 ```tsx
-<RoomProvider id="demo-1" initialPresence={{ cursor: null }}>
+<RoomProvider
+  id="demo-1"
+  initialPresence={{ cursor: null }}
+  initialStorage={() => ({ project: new LiveObject({ name: "Untitled", tags: new LiveList([]), starredBy: new LiveMap() }) })}
+>
   <App />
 </RoomProvider>
 
+const name    = useStorage((root) => root.project.name);           // null until loaded; re-renders only when it changes
+const stars   = useStorage((root) => [...root.project.starredBy.keys()], shallow);
+const rename  = useMutation(({ storage }, v: string) => storage.get("project").set("name", v), []);
 const others  = useOthers();                          // [{ connectionId, id, info, presence, canWrite }]
 const self    = useSelf();                            // { id, info, canWrite, roles }  (roles are a UI hint only)
 const todos   = useStorageArray<Todo>("todos");       // null until synced
@@ -80,6 +92,50 @@ useRejectionListener(({ reason }) => toast(reason));  // the server rejected a d
 ```
 
 `useRoom()` exposes the raw `room.doc` (Yjs) and `room.provider` (Hocuspocus) for editors and other Yjs bindings.
+
+## Live storage
+
+`LiveObject`, `LiveList` and `LiveMap` (`sdk/src/live.ts`) follow the Liveblocks API as I know it
+from general knowledge. I didn't check against their current docs, so method-level differences are possible.
+
+| Structure | Yjs type | Concurrent behaviour |
+|---|---|---|
+| `LiveObject` | `Y.Map` | Per key, last writer wins. Two people editing different keys both keep their change. |
+| `LiveList` | `Y.Array` | Concurrent inserts are all kept, in the same order for everyone. |
+| `LiveMap` | `Y.Map` plus a hidden marker key | Per key, last writer wins. The marker tells a `LiveMap` apart from a `LiveObject` when it arrives from another client. |
+
+- The **root** is a `LiveObject` stored in a top-level `Y.Map` named `storage`. Nest Live structures as deep as you like.
+- **Plain JSON values are immutable.** Change them by replacing them, as in Liveblocks. A string field
+  is replaced as a whole, so two people typing in the same field don't merge character by character.
+  Use the rich-text editor (`Y.XmlFragment`) for that.
+- **`useStorage(selector, isEqual?)`** reads an immutable, frozen snapshot. Unchanged subtrees keep
+  their identity between changes, so selectors and `React.memo` don't re-render needlessly. `shallow` is
+  exported for selectors that build new arrays or objects. Before the first sync it returns `null`.
+- **`initialStorage`** fills only keys that are missing after the first sync, written by a user who can
+  write. It never overwrites existing data.
+- **Values are checked before anything is written.** The SDK refuses `undefined`, `NaN`, class instances,
+  Live structures inside plain JSON, and inserting the same Live structure twice (use `.clone()`). A bad value
+  deep inside a new tree means none of that tree is written.
+- **Viewers can't write**, even through a Live structure used outside `useMutation`: it throws `ReadOnlyError`.
+- **Writes before storage has loaded are refused** (`ctx.storage` throws). Writing early could replace
+  a whole subtree that already exists on the server.
+
+### Differences and limits (Live storage)
+
+- 🟢 **`LiveList.move` is a delete plus a copy.** Yjs has no native move. The moved item is a new
+  structure afterwards: old references to it point at the deleted copy. Tested.
+- 🟡 **A move can drop a concurrent edit.** If someone edits an item at the moment another user moves
+  it, that edit lands on the deleted copy and is lost. This follows from the design; not tested.
+- 🟡 **First-load race.** If two writers open an *empty* room at the same moment, both may write the
+  same initial key. Yjs keeps one of the two, and anything already written into the other is lost.
+  Liveblocks avoids this server-side, as far as I know (general knowledge). A fix here would be to create
+  initial storage on the server. Not tested.
+- 🔴 **The server doesn't validate Live storage.** Unlike the to-do list, any writer can put anything
+  under `storage`. The same guard as the to-do rules can govern it, but I haven't written rules for it.
+- 🔴 **Not built:** undo/redo history, `room.batch` (use `useMutation`), deep-equality selectors,
+  and storage-change webhooks.
+- **Breaking change in this repo:** `createRoomContext` and `Room` now take `<Presence, Storage, Events>`
+  (previously `<Presence, Events>`).
 
 ## Server-side rules
 
@@ -151,6 +207,13 @@ stale shadow copy. The individual schema checks (length, unknown field, wrong ty
 - Limits: events over 16 KiB are dropped; presence over 8 KiB is stripped down to the verified identity; WebSocket frames over 2 MiB close the socket.
 - Reconnect: the client re-fetches a token and re-syncs; stale presence is cleared while offline.
   (Checked manually by killing and restarting the server with the demo open.)
+- Live storage: nested trees sync; concurrent edits to different keys and concurrent list pushes both
+  survive; `initialStorage` never overwrites; `LiveMap` stays a `LiveMap`; moves keep nested contents
+  live; viewers can't write; bad values are refused before any change; storage works after a reset.
+  I broke seven things on purpose and each break was caught: no snapshot invalidation for remote changes,
+  no invalidation of ancestors, no viewer guard, `initialStorage` overwriting, no `LiveMap` marker,
+  no value validation, and `move` copying plain data instead of Live structures. The test missed that
+  last break at first, so I strengthened it.
 - Rules: forged approvals, schema violations, edits to locked items and unauthorised deletes are
   rejected, never reach other clients, and the offender recovers without a reconnect loop.
   Commands refuse the wrong role, the wrong state, viewers and unknown names.
@@ -203,7 +266,7 @@ Be clear-eyed about these before calling it an "alternative":
 ```
 server/   Hocuspocus server: auth, HTTP endpoint, presence/event hooks, rules (guard + commands), SQLite, e2e tests
 sdk/      Client SDK (framework-free Room + React bindings), shared wire protocol
-demo/     Vite + React demo (cursors, approval workflow, reactions, Tiptap editor)
+demo/     Vite + React demo (LiveObject project card, cursors, approval workflow, reactions, Tiptap editor)
 ```
 
 Configuration (environment variables): `PORT` (1234), `DB_PATH`, `AUTH_SECRET`, `ALLOWED_ORIGINS`
