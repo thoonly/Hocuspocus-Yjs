@@ -44,7 +44,7 @@ function Room() {
         </div>
       ) : (
         <main className="grid">
-          <section className="card wide">
+          <section className="card wide" data-cursor-anchor="project">
             <h2>Project (LiveObject)</h2>
             <p className="muted small">
               Storage: a <code>LiveObject</code> with a <code>LiveList</code> of tags and a{" "}
@@ -53,21 +53,21 @@ function Room() {
             </p>
             <ProjectCard />
           </section>
-          <section className="card">
+          <section className="card" data-cursor-anchor="todos">
             <h2>Shared to-do list</h2>
             <p className="muted small">
               Storage: a <code>Y.Array</code> of <code>Y.Map</code>s. Viewers can read but not edit.
             </p>
             <Todos />
           </section>
-          <section className="card">
+          <section className="card" data-cursor-anchor="reactions">
             <h2>Reactions</h2>
             <p className="muted small">
               Broadcast events: sent to everyone <em>else</em>, with a server-verified sender.
             </p>
             <Reactions />
           </section>
-          <section className="card wide">
+          <section className="card wide" data-cursor-anchor="notes">
             <h2>Shared notes</h2>
             <p className="muted small">
               Rich text via Tiptap on the same Yjs document, with remote carets.

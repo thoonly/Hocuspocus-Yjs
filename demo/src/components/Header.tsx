@@ -13,7 +13,7 @@ export function Header() {
   const others = useOthers();
 
   return (
-    <header className="header">
+    <header className="header" data-cursor-anchor="header">
       <div>
         <h1>Collab POC</h1>
         <p className="muted small">

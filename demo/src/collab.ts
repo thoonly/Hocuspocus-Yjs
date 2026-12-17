@@ -10,9 +10,28 @@ const params = new URLSearchParams(location.search);
 export const USER = params.get("user") ?? "alice";
 export const ROOM_ID = params.get("room") ?? "demo-1";
 
+/**
+ * Pointer position that survives different window sizes, scrolling and reflow.
+ * - Over an element marked `data-cursor-anchor`: `anchor` is its name and x/y are
+ *   fractions (0..1) of that element's box.
+ * - Elsewhere: `anchor` is null, x is pixels from the page's centre line and y is
+ *   pixels from the top of the page (the layout is centred).
+ */
+export type CursorPosition = {
+  anchor: string | null;
+  x: number;
+  y: number;
+  /**
+   * More precise: the element under the pointer, as a path of "TAG:childIndex" steps
+   * from the anchor, and x/y as fractions of *that* element. Used when the viewer's
+   * page has the same element there; otherwise the anchor-level x/y are used.
+   */
+  target?: { path: string[]; x: number; y: number };
+};
+
 export type Presence = {
-  /** Pointer position as a fraction of the viewport (0..1), or null when outside. */
-  cursor: { x: number; y: number } | null;
+  /** null when the pointer is outside the window. */
+  cursor: CursorPosition | null;
 };
 
 export type Events = { type: "reaction"; emoji: string };
