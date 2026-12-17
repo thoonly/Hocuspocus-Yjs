@@ -28,6 +28,37 @@ Open two browser windows:
 - `http://localhost:5173/?user=alice&room=demo-1`
 - `http://localhost:5173/?user=bob&room=demo-1`
 
+A **Miro-style whiteboard** at `http://localhost:5173/canvas.html?user=alice` (room `demo-board`) uses the SDK.
+It's an infinite canvas: drag the empty board or hold Space to pan, scroll to pan, and Ctrl+scroll or the
+zoom buttons to zoom; "fit" frames everything.
+- **Tools** (left toolbar; shortcut letters): select (V), hand (H), sticky note (N), rectangle (R),
+  ellipse (O), text (T), pen (P) and eraser for pen strokes (E).
+- **Editing:** click to select, drag to move, use the corner handle to resize, double-click to edit text,
+  and press Delete to remove. A bar above the selection changes the colour or brings the item to the front.
+  The board title is editable.
+- **Storage:** each item is a `LiveObject` in a `LiveMap`. One person can move an item while another
+  edits its text, and both changes are kept. Moves sync live while dragging.
+- **Presence:** cursors with name tags, each user's selection outlined in their colour, and pen strokes
+  as they are drawn. Positions are in world units, so they line up whatever each person's zoom.
+- **Viewers** can pan and zoom only.
+
+Limits:
+- 🔴 **The server doesn't check whiteboard storage.** Any writer can delete or change anyone's items, and
+  the `by` field is set by the client. The to-do guard pattern could restrict this, but I haven't done it.
+- 🟡 **Same-field edits: last writer wins.** Two people typing in the same sticky at once keep one text;
+  text isn't merged character by character.
+- 🟡 **Dragging sends one storage update per pointer move.** That's fine for a demo, but it is chatty on
+  the network and adds to document history.
+- 🔴 **Not built:** multi-select and marquee selection, connectors and arrows, undo/redo, frames,
+  images, comments, a minimap, and mobile pinch-zoom (trackpad pinch works through Ctrl+wheel).
+
+The menu at the top switches between pages. Another page, `http://localhost:5173/example.html?user=alice`, runs the standard
+`@hocuspocus/provider-react` example (`<HocuspocusRoom>` + Tiptap) against the same server, without
+this SDK. Its changes from the upstream example are marked `CHANGED` in `demo/src/example/App.tsx`:
+- a token, because the server refuses connections without one;
+- a `demo-example-document` room name, because the demo users may only open `demo-*` rooms;
+- a read-only editor for viewers.
+
 Demo users: `alice` (writer **and approver**), `bob` (writer), `carol` (read-only viewer),
 `mallory` (no access to `demo-*` rooms). The header links switch users. You should see live
 cursors, avatars, a shared to-do list with an approval workflow, reactions, and a shared
@@ -92,6 +123,30 @@ useRejectionListener(({ reason }) => toast(reason));  // the server rejected a d
 ```
 
 `useRoom()` exposes the raw `room.doc` (Yjs) and `room.provider` (Hocuspocus) for editors and other Yjs bindings.
+
+### `@hocuspocus/provider-react` hooks
+
+`<RoomProvider>` also fills `@hocuspocus/provider-react`'s room context with the room's provider. The
+official hooks therefore work anywhere inside it, and so does code written for that package, such as
+Tiptap setups using `useHocuspocusProvider()`. They are re-exported from `@collab-poc/sdk/react`:
+
+```tsx
+import { useHocuspocusProvider, useHocuspocusSyncStatus } from "@collab-poc/sdk/react";
+
+const provider = useHocuspocusProvider();                 // the room's HocuspocusProvider
+const saving   = useHocuspocusSyncStatus() === "syncing"; // local edits not yet acknowledged
+```
+
+Also available: `useHocuspocusConnectionStatus`, `useHocuspocusEvent` and `useHocuspocusAwareness`.
+
+- **Why not `<HocuspocusRoom>` itself?** It creates and owns its own provider. This SDK must own the
+  provider: the token callback, the reset after a rule violation, server commands and the non-React
+  `Room` (used by the tests) all depend on it. After a reset, the context points at the new provider,
+  and the subtree remounts.
+- **The shared-socket context (`HocuspocusContext`) is deliberately not filled.** A `<HocuspocusRoom>`
+  nested inside would piggyback on a socket that a reset destroys. Each room uses its own socket.
+- **Prefer `useOthers` over `useHocuspocusAwareness`.** `useOthers` lists only users whose identity the
+  server stamped. `useHocuspocusAwareness` returns raw awareness states, including unverified ones.
 
 ## Live storage
 

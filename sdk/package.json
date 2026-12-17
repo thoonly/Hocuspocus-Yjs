@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@hocuspocus/provider": "^4.11.0",
+    "@hocuspocus/provider-react": "^4.11.0",
     "yjs": "^13.6.33"
   },
   "peerDependencies": {

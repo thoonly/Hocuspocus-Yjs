@@ -1,0 +1,2 @@
+.example { max-width: 820px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.example-status { display: flex; justify-content: space-between; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); font-size: 0.9rem; }

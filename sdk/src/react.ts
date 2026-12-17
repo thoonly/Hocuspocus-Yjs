@@ -1,3 +1,4 @@
+import { HocuspocusRoomContext } from "@hocuspocus/provider-react";
 import {
   Fragment,
   type ReactNode,
@@ -6,6 +7,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -83,11 +85,22 @@ export function createRoomContext<
       room ? room.getGeneration : zero,
     );
 
+    // Publish our provider through @hocuspocus/provider-react's own context, so its
+    // hooks (useHocuspocusProvider, useHocuspocusSyncStatus, ...) and anything built
+    // on them work inside <RoomProvider>. The room keeps owning the provider (auth,
+    // rule-violation resets, commands); a reset swaps it, so recompute per generation.
+    // biome-ignore lint/correctness/useExhaustiveDependencies: generation marks a provider swap
+    const hocuspocusRoom = useMemo(() => (room ? { provider: room.provider } : null), [room, generation]);
+
     if (!room) return fallback;
     return createElement(
       RoomContext.Provider,
       { value: room },
-      createElement(Fragment, { key: generation }, children),
+      createElement(
+        HocuspocusRoomContext.Provider,
+        { value: hocuspocusRoom },
+        createElement(Fragment, { key: generation }, children),
+      ),
     );
   }
 
@@ -237,6 +250,24 @@ export function createRoomContext<
     useEventListener,
   };
 }
+
+/**
+ * The official Hocuspocus React hooks, re-exported so apps import them from one
+ * place (and the same module instance as the context <RoomProvider> fills).
+ * They work anywhere inside <RoomProvider>.
+ *
+ * Prefer this SDK's hooks where they overlap: `useOthers` only lists users whose
+ * identity the server verified, while `useHocuspocusAwareness` returns raw
+ * awareness states, including ones not yet stamped by the server.
+ */
+export {
+  useHocuspocusAwareness,
+  useHocuspocusConnectionStatus,
+  useHocuspocusEvent,
+  useHocuspocusProvider,
+  useHocuspocusSyncStatus,
+} from "@hocuspocus/provider-react";
+export type { ConnectionStatus, SyncStatus } from "@hocuspocus/provider-react";
 
 const noopSubscribe = () => () => {};
 const zero = () => 0;

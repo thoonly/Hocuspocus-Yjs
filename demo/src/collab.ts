@@ -68,7 +68,8 @@ export type Todo = {
   approvedAt?: number;
 };
 
-const client = createClient({
+/** Shared by every page that uses the SDK (each page has its own room context). */
+export const client = createClient({
   url: WS_URL,
   // Same contract as Liveblocks' authEndpoint callback: call *your* backend, return { token }.
   authEndpoint: async (room) => {

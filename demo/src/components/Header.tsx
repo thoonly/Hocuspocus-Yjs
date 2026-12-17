@@ -1,4 +1,6 @@
+import { useHocuspocusSyncStatus } from "@collab-poc/sdk/react";
 import { ROOM_ID, USER, useOthers, useSelf, useStatus } from "../collab.ts";
+import { PageNav } from "./PageNav.tsx";
 
 const USERS = [
   { id: "alice", label: "Alice" },
@@ -11,11 +13,16 @@ export function Header() {
   const status = useStatus();
   const self = useSelf();
   const others = useOthers();
+  // From @hocuspocus/provider-react: are our local edits acknowledged by the server yet?
+  const saving = useHocuspocusSyncStatus() === "syncing";
 
   return (
     <header className="header" data-cursor-anchor="header">
       <div>
-        <h1>Collab POC</h1>
+        <div className="title-row">
+          <h1>Collab POC</h1>
+          <PageNav current="sdk" user={USER} />
+        </div>
         <p className="muted small">
           room <code>{ROOM_ID}</code> · you are <strong>{USER}</strong>
           {self && !self.canWrite ? " (read-only)" : ""}
@@ -42,6 +49,9 @@ export function Header() {
             <Avatar key={o.connectionId} name={o.info.name} color={o.info.color} />
           ))}
         </div>
+        {self?.canWrite && (status === "synced" || status === "connected") && (
+          <span className="muted small save-state">{saving ? "Saving…" : "All changes saved"}</span>
+        )}
         <span className={`pill ${status}`}>{status}</span>
       </div>
     </header>

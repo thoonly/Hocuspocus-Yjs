@@ -9,6 +9,8 @@
   },
   "dependencies": {
     "@collab-poc/sdk": "*",
+    "@hocuspocus/provider": "^4.11.0",
+    "@hocuspocus/provider-react": "^4.11.0",
     "@tiptap/core": "^3.35.2",
     "@tiptap/extension-collaboration": "^3.35.2",
     "@tiptap/extension-collaboration-caret": "^3.35.2",
