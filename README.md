@@ -1,0 +1,211 @@
+# Collab POC: a Liveblocks-style realtime layer on Hocuspocus + Yjs
+
+A proof of concept showing that the **realtime core** of Liveblocks (rooms, presence,
+shared storage, broadcast events, permissions, persistence, collaborative text) can be
+built on open-source parts: [Hocuspocus](https://tiptap.dev/docs/hocuspocus) (WebSocket
+server) and [Yjs](https://yjs.dev) (CRDT), plus a **server-side rules layer** so that
+approvals and other governed data can't be forged by a client.
+
+It is **not** a full Liveblocks replacement. See [What this does not cover](#what-this-does-not-cover).
+
+> The Liveblocks comparisons below come from general knowledge of Liveblocks' public API,
+> not from its current docs. Check names and semantics against their docs before relying on them.
+> Hocuspocus here is v4.11.0; the code was written against the installed source, not older docs.
+
+## Run it
+
+Needs Node 22+ (tested on 24).
+
+```powershell
+npm install
+npm run dev        # server on :1234, demo on http://localhost:5173
+npm test           # 32 end-to-end tests (real server, temp SQLite file)
+npm run typecheck
+```
+
+Open two browser windows:
+
+- `http://localhost:5173/?user=alice&room=demo-1`
+- `http://localhost:5173/?user=bob&room=demo-1`
+
+Demo users: `alice` (writer **and approver**), `bob` (writer), `carol` (read-only viewer),
+`mallory` (no access to `demo-*` rooms). The header links switch users. You should see live
+cursors, avatars, a shared to-do list with an approval workflow, reactions, and a shared
+rich-text editor with remote carets.
+
+To see the rules at work: as `bob`, add an item and press **Submit**; as `alice`, press **Approve**.
+Then as `bob`, press **Try to cheat**. It edits the Yjs document directly to approve an item. The
+server rejects it, nobody else sees it, and Bob's copy resets to the server's state.
+
+## How it maps to Liveblocks
+
+| Liveblocks | Here | Where |
+|---|---|---|
+| Room | A Hocuspocus document; room id = document name | |
+| `authEndpoint` + access tokens | `POST /api/auth` returns a room-scoped HS256 JWT (permissions and roles). Hocuspocus `onAuthenticate` verifies it and maps `room:read` to a read-only connection | `server/src/http.ts`, `auth.ts`, `realtime.ts` |
+| Presence (`useMyPresence`, `useOthers`, `useSelf`) | Yjs awareness. The server overwrites `user` with the verified identity | `sdk/src/room.ts`, `server/src/realtime.ts` |
+| Storage (`LiveList` / `LiveMap`, `useStorage`, `useMutation`) | Top-level `Y.Array` / `Y.Map` by name; `useStorageArray`, `useStorageMap`, `useMutation` | `sdk/src/react.ts` |
+| Broadcast events (`useBroadcastEvent`, `useEventListener`) | Hocuspocus stateless messages. The server re-broadcasts with the verified sender and skips the sender | `server/src/realtime.ts` |
+| Liveblocks Yjs / text editor | The same `Y.Doc`. Tiptap runs on `room.doc` + `room.provider` | `demo/src/components/NotesEditor.tsx` |
+| Persistence | `@hocuspocus/extension-sqlite` (one Yjs binary blob per room) | `server/src/server.ts` |
+| `createClient`, `enterRoom`, `createRoomContext` | Same shape | `sdk/src/client.ts`, `react.ts` |
+| (no direct equivalent that I know of) server-enforced rules and commands | `rules/` on the server, `useCommand` / `useRejectionListener` in the SDK | `server/src/rules/`, `sdk/src/room.ts` |
+
+## Using the SDK
+
+```ts
+// collab.ts
+export const { RoomProvider, useOthers, useStorageArray, useMutation, useCommand, ... } =
+  createRoomContext<Presence, Events>(
+    createClient({
+      url: "ws://localhost:1234",
+      // Call YOUR backend, return { token }. Runs on every (re)connect.
+      authEndpoint: (room) => fetch("/api/auth", { method: "POST", body: JSON.stringify({ room }) }).then((r) => r.json()),
+    }),
+  );
+```
+
+```tsx
+<RoomProvider id="demo-1" initialPresence={{ cursor: null }}>
+  <App />
+</RoomProvider>
+
+const others  = useOthers();                          // [{ connectionId, id, info, presence, canWrite }]
+const self    = useSelf();                            // { id, info, canWrite, roles }  (roles are a UI hint only)
+const todos   = useStorageArray<Todo>("todos");       // null until synced
+const addTodo = useMutation(({ getArray }, text: string) => { /* one Yjs transaction */ }, []);
+const send    = useBroadcastEvent();                  // send({ type: "reaction", emoji: "🎉" })
+const command = useCommand();                         // await command("approve", { id })  (rejects with CommandError)
+useRejectionListener(({ reason }) => toast(reason));  // the server rejected a direct write
+```
+
+`useRoom()` exposes the raw `room.doc` (Yjs) and `room.provider` (Hocuspocus) for editors and other Yjs bindings.
+
+## Server-side rules
+
+In a CRDT, every client holds the whole document, so anyone with `room:write` could otherwise write
+anything, including "approved by Alice". The server therefore enforces two things for governed data.
+The demo governs the `todos` array in rooms matching `demo-*` (`server/src/rules/index.ts`).
+
+1. **A guard on direct writes.** Before the server applies a client's document update, it checks
+   the result against the rules. If a rule breaks, the update is **never applied or broadcast**, and
+   that client's connection is closed with a reason. The rules in `server/src/rules/todos.ts`:
+   - Shape: only the known fields; text 1 to 200 characters; `done` is a boolean; at most 100 items; unique ids.
+   - New items start as `draft`, with no approver.
+   - `status`, `approvedBy` and `approvedAt` can't be changed by a direct write.
+   - Items that are `pending` or `approved` are locked: no edits, and only users with the `approver`
+     role may delete them.
+2. **Commands for controlled transitions.** `submit`, `approve` and `reopen` are sent as requests
+   (`useCommand`), not document writes. The server checks the caller's role and the item's state,
+   makes the change itself, and stamps `approvedBy` from the **verified token**, never from the request.
+   Roles come from the signed token, so a client can't grant itself one.
+
+When the guard rejects an update, the client can't "undo" it (Yjs has no way to un-apply a local
+change), so the SDK throws away its local document, reconnects with a fresh one, and tells the app via
+`useRejectionListener`. Presence and identity are kept. **Everything under `<RoomProvider>`
+remounts on a reset**, so keep app-level state (like the toast list in the demo) outside it.
+
+### Trade-offs and limits of the rules layer
+
+- 🟢 **All-or-nothing.** An update is rejected as a whole. A transaction that mixes a valid change and
+  an invalid one loses both (tested). Because the offender then resets to a fresh document, any other
+  edit that was still unsynced is lost too.
+- 🟡 **Collateral loss for offline clients.** I expect a client that was offline for a long time to
+  reconnect with one big update, so one illegal edit would also discard its legal edits, including
+  editor text. This follows from the design but I haven't tested that mix.
+- 🟢 **Only the reason text reaches the client.** Hocuspocus closes the socket with a numeric code, but
+  the provider hands the client only the reason string. The SDK recognises a rejection by the
+  `rule-violation: ` prefix (`RULE_VIOLATION_PREFIX` in `sdk/src/protocol.ts`).
+- 🟢 **Cost grows with governed data.** The server keeps a shadow copy of the governed types and
+  compares before and after for every update that touches them. That's fine for 100 items, and
+  untested beyond that. Updates that don't touch governed types (such as the editor) skip the check.
+- 🟡 **Concurrent updates.** Each update is validated against the state at that moment, and the
+  validation and the apply aren't one atomic step. Two updates that are each legal alone but illegal
+  together (for example a combined item count over the limit) could in theory both pass. I haven't
+  built a test that provokes this.
+- 🟡 **Roles are fixed per connection.** Changing a user's roles takes effect on their next token fetch
+  and reconnect, like permissions.
+- 🟡 **Single process only.** The shadow copies and the command handling live in one Node process.
+  I haven't tried them with Hocuspocus' Redis extension and wouldn't assume they work there.
+- 🔴 **Rules aren't retroactive.** Data saved before a rule existed isn't migrated. In this repo, the
+  `demo-1` to-do from the first version has no `status`, so it counts as locked: only an approver can
+  delete it, and the demo shows no status badge for it. A real rollout needs a migration step.
+- 🔴 **Rules are code, per room pattern.** Adding a governed type means writing a guard in
+  `server/src/rules/` and registering it. There is no schema language and no admin UI.
+- 🔴 **Rejections are logged to the console only.** No audit trail, metrics or alerting.
+
+## What the server enforces (and the tests prove)
+
+Each of these has a test. For the older items I confirmed each test fails when the protection is removed.
+For the rules, I broke seven things on purpose and each break was caught by at least one test:
+the guard never rejecting, no role check on commands, direct changes to `status`, no locking of
+pending or approved items, anyone deleting reviewed items, the approver taken from the request, and a
+stale shadow copy. The individual schema checks (length, unknown field, wrong type) were covered only by the
+"guard never rejects" break, not removed one at a time.
+
+- Tokens: bad signature, expired, or issued for another room means the connection is refused.
+- Viewers (`room:read`): the server ignores their document updates (not just the UI), and the SDK
+  throws `ReadOnlyError` before writing so the local copy can't silently diverge. Viewers can't run commands either.
+- Identity: clients can't claim to be someone else in presence or in broadcast events. Unknown
+  awareness fields are dropped, and a user can't send presence updates for another user's client id.
+- Limits: events over 16 KiB are dropped; presence over 8 KiB is stripped down to the verified identity; WebSocket frames over 2 MiB close the socket.
+- Reconnect: the client re-fetches a token and re-syncs; stale presence is cleared while offline.
+  (Checked manually by killing and restarting the server with the demo open.)
+- Rules: forged approvals, schema violations, edits to locked items and unauthorised deletes are
+  rejected, never reach other clients, and the offender recovers without a reconnect loop.
+  Commands refuse the wrong role, the wrong state, viewers and unknown names.
+
+## What this does not cover
+
+Be clear-eyed about these before calling it an "alternative":
+
+- **Comments / threads, notifications, inbox, mentions.** Not built. These are separate Liveblocks
+  products and a large part of the surface.
+- **REST API and webhooks** (for example "room storage changed", server-side mutation, user-joined events).
+  Hocuspocus has the hooks (`onChange`, `onStoreDocument`, `DirectConnection`), but none of it is wired up here.
+- **Rules beyond the to-do demo.** The rules layer is a working pattern for one governed array, not a
+  general policy engine. See the limits above.
+- **Rate limiting and quotas.** Only size caps. Nothing stops a client flooding presence, events or commands.
+- **Token revocation.** Tokens last 1 hour. Removing someone's access or role takes effect at their next (re)connect.
+- **Horizontal scale.** One Node process and one SQLite file. Hocuspocus has a Redis extension for
+  multi-instance, which I didn't try. Use a real database (Postgres) for production.
+- **Offline persistence in the browser** (IndexedDB). Edits made while offline survive only as long as the tab does.
+- **Render optimisation.** `useStorageArray` re-renders on any change to that array; there are no
+  fine-grained selectors like Liveblocks' `useStorage(selector)`.
+- **Document growth.** Yjs keeps edit history (tombstones) in the document. Long-lived, heavily edited
+  rooms get bigger; there is no compaction or retention policy here.
+- **Observability and admin UI** (dashboard, room inspector, usage metrics, devtools).
+- **Demo auth is fake.** `/api/auth` trusts a `user` field in the request body. It exists only so you
+  can try different users. Replace `server/src/demo-users.ts` and `handleAuth` with a real session check.
+  The server also falls back to a built-in dev signing secret unless `AUTH_SECRET` is set
+  (it refuses to start with it when `NODE_ENV=production`).
+
+## Open questions / decisions needed
+
+1. **Room granularity.** What is one room in the real product: a workspace, a project, a single
+   document? This drives permissions, how big documents get, and how persistence behaves.
+2. **Is reject-and-reset acceptable?** A client that breaks a rule loses its unsynced edits and its
+   page subtree remounts. That's fine for a forged write, which a normal UI never produces. It is harsher
+   for a stale offline client whose edits conflict with a rule. Alternatives: per-change rejection with
+   partial apply (more complex, weaker guarantees), or keeping governed state outside the CRDT behind a normal API.
+3. **Which data is governed?** The rules cover the to-do list only. Someone who knows the real
+   Workstream and Node model needs to say which fields are controlled (approval state, ownership,
+   gate status) and who may change them. I haven't seen that model, so none of it is based on it.
+4. **Which Liveblocks features are actually used today?** If it's mainly presence + storage + a
+   text editor, this approach fits. If Comments/Notifications matter, the build cost grows a lot.
+5. **Hosting and ops.** Who runs it, what scale (concurrent rooms and users per room), and what the
+   availability target is. This decides Redis vs single node and SQLite vs Postgres.
+6. **Identity and roles source.** Which system issues the real session that `/api/auth` should trust,
+   and where do roles like `approver` come from?
+
+## Layout
+
+```
+server/   Hocuspocus server: auth, HTTP endpoint, presence/event hooks, rules (guard + commands), SQLite, e2e tests
+sdk/      Client SDK (framework-free Room + React bindings), shared wire protocol
+demo/     Vite + React demo (cursors, approval workflow, reactions, Tiptap editor)
+```
+
+Configuration (environment variables): `PORT` (1234), `DB_PATH`, `AUTH_SECRET`, `ALLOWED_ORIGINS`
+(browser origins allowed to call `/api/auth`; default is the Vite dev origin).
+Demo build-time: `VITE_COLLAB_HTTP_URL`, `VITE_COLLAB_WS_URL`.

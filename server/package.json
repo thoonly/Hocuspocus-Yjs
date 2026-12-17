@@ -1,0 +1,24 @@
+{
+  "name": "@collab-poc/server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/e2e.test.ts"
+  },
+  "dependencies": {
+    "@hocuspocus/server": "^4.11.0",
+    "@hocuspocus/extension-sqlite": "^4.11.0",
+    "jose": "^6.3.1",
+    "yjs": "^13.6.33"
+  },
+  "devDependencies": {
+    "@hocuspocus/provider": "^4.11.0",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "ws": "^8.18.0",
+    "@types/ws": "^8.5.0"
+  }
+}
