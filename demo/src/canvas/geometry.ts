@@ -1,4 +1,4 @@
-import type { Item, Point } from "./collab.ts";
+import { type Entity, POSTIT_SIZE, type Point } from "./collab.ts";
 
 export type Camera = { x: number; y: number; z: number };
 
@@ -7,6 +7,19 @@ export const MAX_ZOOM = 4;
 export const MIN_SIZE = 40;
 
 export const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+export type Rect = { x: number; y: number; w: number; h: number };
+
+/** Size at scale 1: what an entity is drawn at before `scale` is applied. */
+export function baseSize(e: Entity): [number, number] {
+  return e.entityType === "PostIt" ? [POSTIT_SIZE, POSTIT_SIZE] : (e.size ?? [0, 0]);
+}
+
+/** Where an entity is on the board, scale applied. */
+export function bounds(e: Entity): Rect {
+  const [w, h] = baseSize(e);
+  return { x: e.position[0], y: e.position[1], w: w * e.scale, h: h * e.scale };
+}
 
 /** Screen pixel (relative to the board element) -> world units. */
 export const toWorld = (cam: Camera, sx: number, sy: number): Point => ({
@@ -27,14 +40,15 @@ export function zoomAt(cam: Camera, z: number, sx: number, sy: number): Camera {
   return { x: anchor.x - sx / next, y: anchor.y - sy / next, z: next };
 }
 
-/** A camera that shows all `items` in a viewport of `vw` x `vh` pixels. */
-export function fitCamera(items: readonly Item[], vw: number, vh: number): Camera {
-  if (items.length === 0 || vw === 0 || vh === 0) return { x: -vw / 2, y: -vh / 2, z: 1 };
+/** A camera that shows all `entities` in a viewport of `vw` x `vh` pixels. */
+export function fitCamera(entities: readonly Entity[], vw: number, vh: number): Camera {
+  if (entities.length === 0 || vw === 0 || vh === 0) return { x: -vw / 2, y: -vh / 2, z: 1 };
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const it of items) {
+  for (const e of entities) {
+    const it = bounds(e);
     minX = Math.min(minX, it.x);
     minY = Math.min(minY, it.y);
     maxX = Math.max(maxX, it.x + it.w);
@@ -72,15 +86,18 @@ export function normaliseStroke(abs: readonly number[], width: number) {
   const x = Math.round(minX - half);
   const y = Math.round(minY - half);
   const points = abs.map((v, i) => Math.round(v - (i % 2 === 0 ? x : y)));
-  return { x, y, w: Math.round(maxX - minX + width), h: Math.round(maxY - minY + width), points };
+  const size: [number, number] = [Math.round(maxX - minX + width), Math.round(maxY - minY + width)];
+  return { position: [x, y] as [number, number], size, points };
 }
 
 /** Is world point `p` within `radius` of the stroke's line? */
-export function hitsStroke(item: Item, p: Point, radius: number): boolean {
-  const pts = item.points ?? [];
-  const r = radius + (item.strokeWidth ?? 0) / 2;
-  const px = p.x - item.x;
-  const py = p.y - item.y;
+export function hitsStroke(e: Entity, p: Point, radius: number): boolean {
+  const pts = e.points ?? [];
+  // Work in the stroke's own (unscaled) units.
+  const s = e.scale || 1;
+  const r = radius / s + (e.strokeWidth ?? 0) / 2;
+  const px = (p.x - e.position[0]) / s;
+  const py = (p.y - e.position[1]) / s;
   if (pts.length === 2) return Math.hypot(px - pts[0]!, py - pts[1]!) <= r;
   for (let i = 0; i + 3 < pts.length; i += 2) {
     if (segmentDistance(px, py, pts[i]!, pts[i + 1]!, pts[i + 2]!, pts[i + 3]!) <= r) return true;

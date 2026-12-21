@@ -23,6 +23,15 @@ npm test           # 41 end-to-end tests (real server, temp SQLite file)
 npm run typecheck
 ```
 
+The SDK supports React `^18.2.0 || ^19`. The repo installs React 19; to check React 18 as well:
+
+```powershell
+npm run setup:react18      # installs React 18 into compat/react18 (outside the workspaces)
+npm run typecheck:react18  # SDK + demo against the React 18 types
+npm run dev:react18        # same as dev, but the demo runs on React 18
+npm run build:react18 -w demo
+```
+
 Open two browser windows:
 
 - `http://localhost:5173/?user=alice&room=demo-1`
@@ -84,6 +93,10 @@ server rejects it, nobody else sees it, and Bob's copy resets to the server's st
 | (no direct equivalent that I know of) server-enforced rules and commands | `rules/` on the server, `useCommand` / `useRejectionListener` in the SDK | `server/src/rules/`, `sdk/src/room.ts` |
 
 ## Using the SDK
+
+Frontend engineers integrating this into a React app: start with the
+[React integration spec](docs/frontend-react-integration.md) (setup, auth contract, hook reference, recipes, open questions).
+What core-workspace would need from this repo to replace Liveblocks: [gap analysis](docs/liveblocks-parity-gaps.md).
 
 ```ts
 // collab.ts
@@ -325,7 +338,9 @@ demo/     Vite + React demo (LiveObject project card, cursors, approval workflow
 ```
 
 Configuration (environment variables): `PORT` (1234), `DB_PATH`, `AUTH_SECRET`, `ALLOWED_ORIGINS`
-(browser origins allowed to call `/api/auth`; default is the Vite dev origin).
+(browser origins allowed to call `/api/auth`; default is the Vite dev origin), `LOG_EVENTS`
+(lifecycle log via the Hocuspocus Logger extension; on except in production, `0` turns it off) and
+`LOG_CHANGES` (`1` also logs every document update; noisy).
 Demo build-time: `VITE_COLLAB_HTTP_URL`, `VITE_COLLAB_WS_URL`.
 
 To change them, copy the examples and edit (both copies are git-ignored):

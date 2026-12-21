@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "dev:react18": "vite --mode react18",
+    "build:react18": "vite build --mode react18",
+    "typecheck:react18": "tsc --noEmit -p tsconfig.react18.json"
   },
   "dependencies": {
     "@collab-poc/sdk": "*",

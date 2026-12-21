@@ -1,8 +1,8 @@
 export { createClient } from "./client.ts";
 export type { Client, ClientOptions, EnterRoomOptions } from "./client.ts";
 export { CommandError, ReadOnlyError, Room, STORAGE_ROOT } from "./room.ts";
-export { LiveList, LiveMap, LiveObject, shallow } from "./live.ts";
-export type { Lson, LsonObject, ToImmutable } from "./live.ts";
+export { LiveList, LiveMap, LiveObject, fromPlainLson, shallow, toPlainLson } from "./live.ts";
+export type { Lson, LsonObject, PlainLson, ToImmutable } from "./live.ts";
 export type {
   MutationContext,
   Other,

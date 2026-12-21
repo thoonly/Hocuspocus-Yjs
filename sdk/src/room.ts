@@ -2,6 +2,7 @@ import { HocuspocusProvider, WebSocketStatus } from "@hocuspocus/provider";
 import * as Y from "yjs";
 import {
   RULE_VIOLATION_PREFIX,
+  STORAGE_ROOT,
   type CommandFrameIn,
   type CommandFrameOut,
   type EventFrameIn,
@@ -55,8 +56,7 @@ export interface RoomEvent<E> {
   event: E;
 }
 
-/** Name of the top-level Y.Map that holds the LiveObject storage root. */
-export const STORAGE_ROOT = "storage";
+export { STORAGE_ROOT };
 
 export interface MutationContext<P, S extends LsonObject = LsonObject> {
   /** The storage root (Liveblocks-style). Throws if storage has not loaded yet. */

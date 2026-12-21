@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // Don't auto-include the root @types (React 19); the SDK uses no Node globals.
+    "types": [],
+    "paths": {
+      "react": ["../compat/react18/node_modules/@types/react"],
+      "react/*": ["../compat/react18/node_modules/@types/react/*"]
+    }
+  }
+}

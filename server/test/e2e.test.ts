@@ -16,7 +16,10 @@ import {
   type Room,
   type RoomEvent,
   createClient,
+  fromPlainLson,
+  toPlainLson,
 } from "../../sdk/src/index.ts";
+import { parseStorage } from "../src/doc-json.ts";
 import { createCollabServer } from "../src/server.ts";
 
 type Presence = { cursor: { x: number; y: number } | null };
@@ -887,5 +890,152 @@ describe("live storage (LiveObject / LiveList / LiveMap)", () => {
 
     bob.mutate(({ storage }) => storage.get("settings")!.set("title", "After reset"));
     await waitFor("alice sees post-reset storage edit", () => snap(alice)!.settings!.title === "After reset");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Liveblocks typed JSON: toPlainLson / fromPlainLson and /api/rooms/:room/storage
+// ---------------------------------------------------------------------------
+
+/** The format the whiteboard stores (the sample this feature was built from). */
+const SAMPLE = {
+  liveblocksType: "LiveObject",
+  data: {
+    meshList: {
+      liveblocksType: "LiveMap",
+      data: {
+        "8cb73256-8444-4a6d-88a3-2d38b0422e26": {
+          liveblocksType: "LiveObject",
+          data: {
+            entityType: "PostIt",
+            color: "#88CEF7",
+            content: "",
+            scale: 1,
+            position: [76.00000000000001, 77],
+            id: "8cb73256-8444-4a6d-88a3-2d38b0422e26",
+            order: 1,
+            created: { userId: "JDtW40", date: "2026-12-18T06:52:33.904Z" },
+          },
+        },
+      },
+    },
+  },
+};
+
+const storageUrl = (room: string) => `${httpUrl}/api/rooms/${encodeURIComponent(room)}/storage`;
+
+async function storageRequest(room: string, token: string | null, body?: unknown) {
+  const res = await fetch(storageUrl(room), {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, json: (await res.json()) as any };
+}
+
+describe("typed JSON (Liveblocks format)", () => {
+  it("exports every Live type with its liveblocksType, and round-trips", () => {
+    const tree = new LiveObject({
+      title: "Plan",
+      tags: new LiveList(["a", "b"]),
+      scores: new LiveMap<string, number>([["alice", 3]]),
+      meta: { nested: [1, { deep: true }] },
+    });
+    const expected = {
+      liveblocksType: "LiveObject",
+      data: {
+        title: "Plan",
+        tags: { liveblocksType: "LiveList", data: ["a", "b"] },
+        scores: { liveblocksType: "LiveMap", data: { alice: 3 } },
+        meta: { nested: [1, { deep: true }] },
+      },
+    };
+    assert.deepEqual(toPlainLson(tree), expected);
+    assert.deepEqual(JSON.parse(JSON.stringify(tree)), expected, "JSON.stringify uses the same format");
+    assert.deepEqual(toPlainLson(fromPlainLson(expected)), expected);
+    assert.deepEqual(toPlainLson(fromPlainLson(SAMPLE)), SAMPLE);
+  });
+
+  it("exports attached storage without the internal LiveMap marker", async () => {
+    const alice = join("alice", "demo-json-attached", undefined, initial);
+    await synced(alice);
+    await waitFor("storage initialised", () => snap(alice)?.scores !== undefined);
+    alice.mutate(({ storage }) => storage.get("scores")!.set("bob", 7));
+    const { root } = await alice.getStorage();
+    const json = JSON.stringify(root);
+    assert.ok(!json.includes("\\u0000"), "no marker key");
+    assert.deepEqual((toPlainLson(root) as any).data.scores, { liveblocksType: "LiveMap", data: { bob: 7 } });
+  });
+
+  it("rejects malformed input with the path of the bad node", () => {
+    assert.throws(() => fromPlainLson({ liveblocksType: "LiveSet", data: [] }), /root: unknown liveblocksType/);
+    assert.throws(
+      () => fromPlainLson({ liveblocksType: "LiveObject", data: { l: { liveblocksType: "LiveList", data: {} } } }),
+      /root\.l: LiveList data must be an array/,
+    );
+    assert.throws(() => parseStorage({ liveblocksType: "LiveMap", data: {} }), /must be a LiveObject/);
+    assert.throws(
+      () => parseStorage({ liveblocksType: "LiveObject", data: { plain: { inner: { liveblocksType: "LiveList", data: [] } } } }),
+      /Live structure can't sit inside a plain JSON value/,
+    );
+    const evil = JSON.parse('{"liveblocksType":"LiveObject","data":{"o":{"__proto__":{"x":1}}}}');
+    const o = (fromPlainLson(evil) as LiveObject).get("o") as Record<string, unknown>;
+    assert.ok(Object.hasOwn(o, "__proto__"), "__proto__ stays an ordinary key");
+    assert.equal(Object.getPrototypeOf(o), Object.prototype);
+  });
+});
+
+describe("storage HTTP API", () => {
+  it("needs a token for that room: read to export, write to import", async () => {
+    const room = "demo-http-auth";
+    assert.equal((await storageRequest(room, null)).status, 401);
+    assert.equal((await storageRequest(room, "not-a-jwt")).status, 401);
+
+    const otherRoom = (await fetchToken("demo-http-other", "alice")).token;
+    assert.equal((await storageRequest(room, otherRoom)).status, 403, "tokens are scoped to one room");
+
+    const carol = (await fetchToken(room, "carol")).token;
+    assert.equal((await storageRequest(room, carol)).status, 200, "a viewer can export");
+    assert.equal((await storageRequest(room, carol, SAMPLE)).status, 403, "a viewer can't import");
+  });
+
+  it("imports the sample, connected clients see it, and export returns it", async () => {
+    const room = "demo-http-import";
+    const bob = join("bob", room, undefined, initial);
+    await synced(bob);
+    await waitFor("bob initialised", () => snap(bob)?.settings !== undefined);
+
+    const { token } = await fetchToken(room, "alice");
+    const posted = await storageRequest(room, token, SAMPLE);
+    assert.equal(posted.status, 200);
+    assert.deepEqual(posted.json, SAMPLE, "keys missing from the import are removed");
+
+    const live = () => snap(bob) as any;
+    await waitFor("bob sees the import", () => live()?.meshList?.size === 1);
+    assert.equal(live().settings, undefined);
+    assert.deepEqual(
+      live().meshList.get("8cb73256-8444-4a6d-88a3-2d38b0422e26").position,
+      [76.00000000000001, 77],
+    );
+    const { root } = await bob.getStorage();
+    assert.deepEqual(toPlainLson(root), SAMPLE, "the client exports the same JSON");
+
+    assert.deepEqual((await storageRequest(room, token)).json, SAMPLE);
+  });
+
+  it("a malformed import is a 400 and changes nothing", async () => {
+    const room = "demo-http-bad";
+    const { token } = await fetchToken(room, "alice");
+    assert.equal((await storageRequest(room, token, SAMPLE)).status, 200);
+
+    const bad = structuredClone(SAMPLE) as any;
+    bad.data.extra = { liveblocksType: "LiveList", data: "nope" };
+    const res = await storageRequest(room, token, bad);
+    assert.equal(res.status, 400);
+    assert.match(res.json.error, /root\.extra: LiveList data must be an array/);
+    assert.deepEqual((await storageRequest(room, token)).json, SAMPLE);
   });
 });

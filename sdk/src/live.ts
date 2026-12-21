@@ -14,6 +14,11 @@
  *
  * Plain JSON values (strings, numbers, plain objects, arrays...) are stored as
  * immutable values: replacing them is the only way to change them.
+ *
+ * `toPlainLson` / `fromPlainLson` (and `JSON.stringify` on any Live structure)
+ * use Liveblocks' typed JSON format, which says what each node is:
+ *
+ *   { "liveblocksType": "LiveObject", "data": { "items": { "liveblocksType": "LiveMap", "data": { ... } } } }
  */
 import * as Y from "yjs";
 import type { Json } from "./protocol.ts";
@@ -30,6 +35,16 @@ export type ToImmutable<T> =
       : T extends LiveMap<infer K, infer V>
         ? ReadonlyMap<K, ToImmutable<V>>
         : T;
+
+/**
+ * Liveblocks' typed JSON form of a Live structure: every Live node says what it
+ * is, plain JSON values are left as they are.
+ */
+export type PlainLson =
+  | Json
+  | { liveblocksType: "LiveObject"; data: { [key: string]: PlainLson } }
+  | { liveblocksType: "LiveMap"; data: { [key: string]: PlainLson } }
+  | { liveblocksType: "LiveList"; data: PlainLson[] };
 
 type AnyLive = LiveObject<any> | LiveList<any> | LiveMap<string, any>;
 type AnyY = Y.AbstractType<any>;
@@ -233,6 +248,11 @@ export class LiveObject<O extends LsonObject = LsonObject> {
     return (this.#y ? immutableOfY(this.#y) : this._buildImmutable()) as ToImmutable<LiveObject<O>>;
   }
 
+  /** Liveblocks' typed JSON form, also what `JSON.stringify` gives. */
+  toJSON(): PlainLson {
+    return toPlainLson(this);
+  }
+
   /** A detached deep copy, which you can insert somewhere else. */
   clone(): LiveObject<O> {
     return new LiveObject(
@@ -408,6 +428,11 @@ export class LiveList<T extends Lson = Lson> {
     return (this.#y ? immutableOfY(this.#y) : this._buildImmutable()) as readonly ToImmutable<T>[];
   }
 
+  /** Liveblocks' typed JSON form, also what `JSON.stringify` gives. */
+  toJSON(): PlainLson {
+    return toPlainLson(this);
+  }
+
   clone(): LiveList<T> {
     return new LiveList(this.toArray().map(cloneLson));
   }
@@ -516,6 +541,11 @@ export class LiveMap<K extends string = string, V extends Lson = Lson> {
     return (this.#y ? immutableOfY(this.#y) : this._buildImmutable()) as ReadonlyMap<K, ToImmutable<V>>;
   }
 
+  /** Liveblocks' typed JSON form, also what `JSON.stringify` gives. */
+  toJSON(): PlainLson {
+    return toPlainLson(this);
+  }
+
   clone(): LiveMap<K, V> {
     return new LiveMap(this.entries().map(([k, v]) => [k, cloneLson(v)] as const));
   }
@@ -547,7 +577,68 @@ export class LiveMap<K extends string = string, V extends Lson = Lson> {
   }
 }
 
+// ------------------------------------------------- typed JSON (Liveblocks format)
+
+/** Liveblocks' typed JSON form of a value. Works on attached and detached structures. */
+export function toPlainLson(v: Lson): PlainLson {
+  if (v instanceof LiveObject) {
+    return { liveblocksType: "LiveObject", data: plainEntries(Object.entries(v.toObject())) };
+  }
+  if (v instanceof LiveMap) {
+    return { liveblocksType: "LiveMap", data: plainEntries(v.entries()) };
+  }
+  if (v instanceof LiveList) {
+    return { liveblocksType: "LiveList", data: v.toArray().map(toPlainLson) };
+  }
+  return v;
+}
+
+function plainEntries(entries: [string, Lson | undefined][]): { [key: string]: PlainLson } {
+  const out: { [key: string]: PlainLson } = {};
+  for (const [k, v] of entries) if (v !== undefined) out[k] = toPlainLson(v);
+  return out;
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Build *detached* Live structures from Liveblocks' typed JSON, ready to insert.
+ * Any object with a `liveblocksType` key is read as a Live node, wherever it is;
+ * one inside a plain JSON value is rejected when you insert the result. Throws a
+ * TypeError naming the path of the first malformed node.
+ */
+export function fromPlainLson(p: unknown, path = "root"): Lson {
+  if (Array.isArray(p)) return p.map((x, i) => fromPlainLson(x, `${path}[${i}]`)) as Json;
+  if (!isPlainObject(p)) return p as Json;
+  if (!("liveblocksType" in p)) {
+    // fromEntries, not assignment: a "__proto__" key from JSON.parse must stay a key.
+    return Object.fromEntries(
+      Object.entries(p).map(([k, v]) => [k, fromPlainLson(v, `${path}.${k}`)]),
+    ) as Json;
+  }
+  const { liveblocksType: type, data } = p;
+  switch (type) {
+    case "LiveObject":
+    case "LiveMap": {
+      if (!isPlainObject(data)) throw new TypeError(`${path}: ${type} data must be an object`);
+      const entries = Object.entries(data).map(([k, v]) => [k, fromPlainLson(v, `${path}.${k}`)] as const);
+      return type === "LiveObject" ? new LiveObject(Object.fromEntries(entries)) : new LiveMap(entries);
+    }
+    case "LiveList":
+      if (!Array.isArray(data)) throw new TypeError(`${path}: LiveList data must be an array`);
+      return new LiveList(data.map((v, i) => fromPlainLson(v, `${path}[${i}]`)));
+    default:
+      throw new TypeError(`${path}: unknown liveblocksType ${JSON.stringify(type)}`);
+  }
+}
+
 // ------------------------------------------------- hooks for the Room (internal)
+
+/** @internal Throw if `v` can't be inserted (the same checks as `set`), without changing anything. */
+export function _checkLson(v: unknown, path: string): void {
+  checkValue(v, new Set(), path);
+}
 
 /** @internal The storage root: a top-level Y.Map, always a LiveObject. */
 export function _storageRoot<S extends LsonObject>(y: Y.Map<unknown>): LiveObject<S> {

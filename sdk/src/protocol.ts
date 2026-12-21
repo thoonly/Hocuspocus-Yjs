@@ -13,6 +13,9 @@ export type Json =
 
 export type JsonObject = { [key: string]: Json | undefined };
 
+/** Name of the top-level Y.Map that holds the LiveObject storage root. */
+export const STORAGE_ROOT = "storage";
+
 /** Same idea as Liveblocks' `room:read` / `room:write`. */
 export type Permission = "room:read" | "room:write";
 

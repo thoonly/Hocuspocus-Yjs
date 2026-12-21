@@ -1,0 +1,11 @@
+{
+  "name": "@collab-poc/compat-react18",
+  "private": true,
+  "description": "React 18 install used only by the typecheck:react18 / dev:react18 / build:react18 scripts. Kept out of the npm workspaces because react-dom@18 peers react@^18 and the workspaces hoist React 19.",
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  }
+}

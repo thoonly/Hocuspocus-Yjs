@@ -1,6 +1,7 @@
 import { LiveObject } from "@collab-poc/sdk";
 import {
   type Dispatch,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type SetStateAction,
   memo,
@@ -12,9 +13,10 @@ import {
 } from "react";
 import {
   type BoardPresence,
-  type Item,
-  type ItemData,
-  type ItemType,
+  type Entity,
+  type EntityData,
+  type EntityType,
+  POSTIT_SIZE,
   type Point,
   USER,
   useMutation,
@@ -26,6 +28,8 @@ import {
 import {
   type Camera,
   MIN_SIZE,
+  baseSize,
+  bounds,
   hitsStroke,
   normaliseStroke,
   toPath,
@@ -45,12 +49,25 @@ const MAX_POINTS = 2000;
 const PRESENCE_TAIL = 240;
 const ERASER_RADIUS = 10;
 
-const DEFAULTS: Record<Exclude<ItemType, "stroke">, Pick<ItemData, "w" | "h" | "color" | "text">> = {
-  sticky: { w: 200, h: 200, color: STICKY_COLORS[0]!, text: "" },
-  rect: { w: 220, h: 140, color: SHAPE_COLORS[1]!, text: "" },
-  ellipse: { w: 200, h: 140, color: SHAPE_COLORS[2]!, text: "" },
-  text: { w: 260, h: 60, color: INK_COLORS[0]!, text: "" },
+/** What each creation tool drops on the board. PostIts have no `size` (see POSTIT_SIZE). */
+const DEFAULTS: Record<"sticky" | "rect" | "ellipse" | "text", Pick<EntityData, "entityType" | "color" | "size">> = {
+  sticky: { entityType: "PostIt", color: STICKY_COLORS[0]! },
+  rect: { entityType: "Rectangle", color: SHAPE_COLORS[1]!, size: [220, 140] },
+  ellipse: { entityType: "Ellipse", color: SHAPE_COLORS[2]!, size: [200, 140] },
+  text: { entityType: "Text", color: INK_COLORS[0]!, size: [260, 60] },
 };
+
+/** CSS class suffix per entity type (canvas.css). */
+const CLASS: Record<EntityType, string> = {
+  PostIt: "sticky",
+  Rectangle: "rect",
+  Ellipse: "ellipse",
+  Text: "text",
+  Stroke: "stroke",
+};
+
+/** Two decimals is plenty for a scale factor and keeps the stored JSON short. */
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 type Gesture =
   | { kind: "pan"; sx: number; sy: number; cam: Camera }
@@ -75,7 +92,7 @@ export interface BoardProps {
 
 export function Board(props: BoardProps) {
   const { cam, setCam, size, tool, setTool, ink, selected, setSelected, editing, setEditing, spaceDown } = props;
-  const items = useStorage((root) => root.items);
+  const items = useStorage((root) => root.meshList);
   const others = useOthers();
   const self = useSelf();
   const canWrite = self?.canWrite ?? false;
@@ -85,21 +102,22 @@ export function Board(props: BoardProps) {
   const [draft, setDraft] = useState<number[] | null>(null);
   const [panning, setPanning] = useState(false);
 
-  /** Items in stacking order. Unchanged items keep their identity, so ItemView memo works. */
+  /** Entities in stacking order. Unchanged ones keep their identity, so ItemView memo works. */
   const ordered = useMemo(
-    () => (items ? [...items.entries()].sort((a, b) => a[1].z - b[1].z) : []),
+    () => (items ? [...items.entries()].sort((a, b) => a[1].order - b[1].order) : []),
     [items],
   );
-  const topZ = ordered.length ? ordered[ordered.length - 1]![1].z : 0;
+  const topZ = ordered.length ? ordered[ordered.length - 1]![1].order : 0;
 
   // ------------------------------------------------------------ mutations
-  const createItem = useMutation(({ storage }, id: string, data: ItemData) => {
-    storage.get("items").set(id, new LiveObject(data));
+  const createItem = useMutation(({ storage }, data: EntityData) => {
+    storage.get("meshList").set(data.id, new LiveObject(data));
   }, []);
-  const patchItem = useMutation(({ storage }, id: string, patch: Partial<ItemData>) => {
-    storage.get("items").get(id)?.update(patch);
+  const patchItem = useMutation(({ storage }, id: string, patch: Partial<EntityData>) => {
+    storage.get("meshList").get(id)?.update(patch);
   }, []);
-  const deleteItem = useMutation(({ storage }, id: string) => storage.get("items").delete(id), []);
+  const deleteItem = useMutation(({ storage }, id: string) => storage.get("meshList").delete(id), []);
+  const created = () => ({ userId: self?.id ?? USER, date: new Date().toISOString() });
 
   // ------------------------------------------------------------- presence
   // At most one presence update per ~30 ms; later patches win. A timer rather than
@@ -183,7 +201,7 @@ export function Board(props: BoardProps) {
   const eraseAt = (p: Point) => {
     for (let i = ordered.length - 1; i >= 0; i--) {
       const [id, it] = ordered[i]!;
-      if (it.type === "stroke" && hitsStroke(it, p, ERASER_RADIUS / cam.z)) return deleteItem(id);
+      if (it.entityType === "Stroke" && hitsStroke(it, p, ERASER_RADIUS / cam.z)) return deleteItem(id);
     }
   };
 
@@ -210,22 +228,27 @@ export function Board(props: BoardProps) {
       return eraseAt(p);
     }
     // sticky / rect / ellipse / text: drop one centred on the click, then edit it.
+    // preventDefault stops the follow-up mousedown, whose default action would blur
+    // the new item's autofocused textarea and end editing straight away.
+    e.preventDefault();
     const d = DEFAULTS[tool];
+    const [w, h] = d.size ?? [POSTIT_SIZE, POSTIT_SIZE];
     const id = crypto.randomUUID();
-    createItem(id, {
-      type: tool,
+    createItem({
       ...d,
-      x: Math.round(p.x - d.w / 2),
-      y: Math.round(p.y - d.h / 2),
-      z: topZ + 1,
-      by: self?.id ?? USER,
+      id,
+      content: "",
+      scale: 1,
+      position: [Math.round(p.x - w / 2), Math.round(p.y - h / 2)],
+      order: topZ + 1,
+      created: created(),
     });
     setTool("select");
     setSelected(id);
     setEditing(id);
   };
 
-  const onItemPointerDown = (e: ReactPointerEvent, id: string, it: Item) => {
+  const onItemPointerDown = (e: ReactPointerEvent, id: string, it: Entity) => {
     // Pen, eraser and creation tools draw over items; let the board handle them.
     if (editing === id) {
       e.stopPropagation(); // clicks inside the text box just move the caret
@@ -237,13 +260,13 @@ export function Board(props: BoardProps) {
     setSelected(id);
     if (!canWrite) return;
     const p = worldOf(e);
-    gesture.current = { kind: "move", id, dx: p.x - it.x, dy: p.y - it.y };
+    gesture.current = { kind: "move", id, dx: p.x - it.position[0], dy: p.y - it.position[1] };
     capture(e.pointerId);
   };
 
-  const onResizePointerDown = (e: ReactPointerEvent, id: string, it: Item) => {
+  const onResizePointerDown = (e: ReactPointerEvent, id: string, it: Entity) => {
     e.stopPropagation();
-    gesture.current = { kind: "resize", id, x: it.x, y: it.y };
+    gesture.current = { kind: "resize", id, x: it.position[0], y: it.position[1] };
     capture(e.pointerId);
   };
 
@@ -258,14 +281,18 @@ export function Board(props: BoardProps) {
         return;
       case "move":
         // Live: others see the item move while it is dragged.
-        patchItem(g.id, { x: Math.round(p.x - g.dx), y: Math.round(p.y - g.dy) });
+        patchItem(g.id, { position: [Math.round(p.x - g.dx), Math.round(p.y - g.dy)] });
         return;
-      case "resize":
-        patchItem(g.id, {
-          w: Math.max(MIN_SIZE, Math.round(p.x - g.x)),
-          h: Math.max(MIN_SIZE, Math.round(p.y - g.y)),
-        });
+      case "resize": {
+        const it = items?.get(g.id);
+        if (!it) return;
+        const w = Math.max(MIN_SIZE, p.x - g.x);
+        const h = Math.max(MIN_SIZE, p.y - g.y);
+        // A PostIt stays square and grows by `scale`; the rest change their base size.
+        if (it.entityType === "PostIt") patchItem(g.id, { scale: round2(Math.max(w, h) / POSTIT_SIZE) });
+        else patchItem(g.id, { size: [Math.round(w / it.scale), Math.round(h / it.scale)] });
         return;
+      }
       case "erase":
         return eraseAt(p);
       case "draw": {
@@ -289,32 +316,43 @@ export function Board(props: BoardProps) {
     setDraft(null);
     sendPresence({ drawing: null });
     const s = normaliseStroke(g.points, ink.width);
-    createItem(crypto.randomUUID(), {
-      type: "stroke",
+    createItem({
+      entityType: "Stroke",
+      id: crypto.randomUUID(),
       ...s,
       color: ink.color,
       strokeWidth: ink.width,
-      text: "",
-      z: topZ + 1,
-      by: self?.id ?? USER,
+      content: "",
+      scale: 1,
+      order: topZ + 1,
+      created: created(),
     });
   };
 
-  const onItemDoubleClick = (id: string, it: Item) => {
-    if (canWrite && it.type !== "stroke") {
-      setSelected(id);
-      setEditing(id);
-    }
+  /**
+   * Double-click to edit, handled on the board rather than on each item: a click on an
+   * item captures the pointer on the svg (for dragging), so the browser sends the
+   * click and dblclick to the svg, not to the item. Find the item under the pointer.
+   */
+  const onBoardDoubleClick = (e: ReactMouseEvent<SVGSVGElement>) => {
+    if (tool !== "select" || spaceDown || !canWrite) return;
+    const hit =
+      (e.target as Element).closest("[data-item-id]") ??
+      document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-item-id]");
+    const id = hit?.getAttribute("data-item-id");
+    const it = id ? items?.get(id) : undefined;
+    if (!id || !it || it.entityType === "Stroke") return;
+    setSelected(id);
+    setEditing(id);
   };
 
   // Stable callbacks for ItemView, so its memo isn't defeated by new functions every render.
-  const latest = useRef({ onItemPointerDown, onItemDoubleClick, patchItem, setEditing });
-  latest.current = { onItemPointerDown, onItemDoubleClick, patchItem, setEditing };
+  const latest = useRef({ onItemPointerDown, patchItem, setEditing });
+  latest.current = { onItemPointerDown, patchItem, setEditing };
   const itemHandlers = useMemo(
     () => ({
-      down: (e: ReactPointerEvent, id: string, it: Item) => latest.current.onItemPointerDown(e, id, it),
-      dbl: (id: string, it: Item) => latest.current.onItemDoubleClick(id, it),
-      text: (id: string, patch: Partial<ItemData>) => latest.current.patchItem(id, patch),
+      down: (e: ReactPointerEvent, id: string, it: Entity) => latest.current.onItemPointerDown(e, id, it),
+      text: (id: string, patch: Partial<EntityData>) => latest.current.patchItem(id, patch),
       stop: () => latest.current.setEditing(null),
     }),
     [],
@@ -328,6 +366,7 @@ export function Board(props: BoardProps) {
   }, [others]);
 
   const selectedItem = selected ? items?.get(selected) : undefined;
+  const sel = selectedItem ? bounds(selectedItem) : null;
   const cursorClass = panning
     ? "grabbing"
     : spaceDown || tool === "hand"
@@ -348,6 +387,7 @@ export function Board(props: BoardProps) {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onDoubleClick={onBoardDoubleClick}
       onPointerLeave={() => sendPresence({ cursor: null })}
       role="application"
       aria-label="Whiteboard"
@@ -377,16 +417,16 @@ export function Board(props: BoardProps) {
             item={it}
             editing={editing === id}
             onPointerDown={itemHandlers.down}
-            onDoubleClick={itemHandlers.dbl}
             onText={itemHandlers.text}
             onStopEditing={itemHandlers.stop}
           />
         ))}
 
         {/* Other people's selections, in their colour. */}
-        {ordered.map(([id, it]) => {
+        {ordered.map(([id, e]) => {
           const who = othersSelecting.get(id);
           if (!who) return null;
+          const it = bounds(e);
           return (
             <g key={`sel-${id}`} pointerEvents="none">
               <rect
@@ -410,24 +450,24 @@ export function Board(props: BoardProps) {
         })}
 
         {/* My selection with a resize handle. */}
-        {selectedItem && (
+        {selectedItem && sel && (
           <g>
             <rect
-              x={selectedItem.x - 4}
-              y={selectedItem.y - 4}
-              width={selectedItem.w + 8}
-              height={selectedItem.h + 8}
+              x={sel.x - 4}
+              y={sel.y - 4}
+              width={sel.w + 8}
+              height={sel.h + 8}
               fill="none"
               stroke="#4262ff"
               strokeWidth={2}
               vectorEffect="non-scaling-stroke"
               pointerEvents="none"
             />
-            {canWrite && selectedItem.type !== "stroke" && (
+            {canWrite && selectedItem.entityType !== "Stroke" && (
               <rect
                 className="resize-handle"
-                x={selectedItem.x + selectedItem.w + 4 - 6 / cam.z}
-                y={selectedItem.y + selectedItem.h + 4 - 6 / cam.z}
+                x={sel.x + sel.w + 4 - 6 / cam.z}
+                y={sel.y + sel.h + 4 - 6 / cam.z}
                 width={12 / cam.z}
                 height={12 / cam.z}
                 fill="#fff"
@@ -494,25 +534,28 @@ export function Board(props: BoardProps) {
 
 interface ItemViewProps {
   id: string;
-  item: Item;
+  item: Entity;
   editing: boolean;
-  onPointerDown: (e: ReactPointerEvent, id: string, it: Item) => void;
-  onDoubleClick: (id: string, it: Item) => void;
-  onText: (id: string, patch: Partial<ItemData>) => void;
+  onPointerDown: (e: ReactPointerEvent, id: string, it: Entity) => void;
+  onText: (id: string, patch: Partial<EntityData>) => void;
   onStopEditing: () => void;
 }
 
-/** Memoised on the item snapshot: unchanged items keep their identity and skip re-rendering. */
-const ItemView = memo(function ItemView({ id, item: it, editing, onPointerDown, onDoubleClick, onText, onStopEditing }: ItemViewProps) {
+/**
+ * Memoised on the entity snapshot: unchanged entities keep their identity and skip
+ * re-rendering. Drawn at base size, then scaled, so a scaled PostIt scales its text too.
+ */
+const ItemView = memo(function ItemView({ id, item: it, editing, onPointerDown, onText, onStopEditing }: ItemViewProps) {
   const common = {
     onPointerDown: (e: ReactPointerEvent) => onPointerDown(e, id, it),
-    onDoubleClick: () => onDoubleClick(id, it),
     "data-item-id": id,
   };
+  const transform = `translate(${it.position[0]} ${it.position[1]}) scale(${it.scale})`;
+  const cls = CLASS[it.entityType];
 
-  if (it.type === "stroke") {
+  if (it.entityType === "Stroke") {
     return (
-      <g {...common} transform={`translate(${it.x} ${it.y})`}>
+      <g {...common} transform={transform}>
         {/* Wide transparent copy so thin lines are easy to click. */}
         <path d={toPath(it.points ?? [])} stroke="transparent" strokeWidth={Math.max(16, it.strokeWidth ?? 0)} fill="none" strokeLinecap="round" />
         <path
@@ -527,37 +570,39 @@ const ItemView = memo(function ItemView({ id, item: it, editing, onPointerDown, 
     );
   }
 
+  const [w, h] = baseSize(it);
   const body =
-    it.type === "sticky" ? (
-      <rect width={it.w} height={it.h} fill={it.color} filter="url(#sticky-shadow)" />
-    ) : it.type === "rect" ? (
-      <rect width={it.w} height={it.h} rx={6} fill={it.color} stroke="#1c2024" strokeWidth={2} />
-    ) : it.type === "ellipse" ? (
-      <ellipse cx={it.w / 2} cy={it.h / 2} rx={it.w / 2} ry={it.h / 2} fill={it.color} stroke="#1c2024" strokeWidth={2} />
+    it.entityType === "PostIt" ? (
+      <rect width={w} height={h} fill={it.color} filter="url(#sticky-shadow)" />
+    ) : it.entityType === "Rectangle" ? (
+      <rect width={w} height={h} rx={6} fill={it.color} stroke="#1c2024" strokeWidth={2} />
+    ) : it.entityType === "Ellipse" ? (
+      <ellipse cx={w / 2} cy={h / 2} rx={w / 2} ry={h / 2} fill={it.color} stroke="#1c2024" strokeWidth={2} />
     ) : (
-      <rect width={it.w} height={it.h} fill="transparent" />
+      <rect width={w} height={h} fill="transparent" />
     );
+  const isText = it.entityType === "Text";
 
   return (
-    <g {...common} transform={`translate(${it.x} ${it.y})`} className={`item item-${it.type}`}>
+    <g {...common} transform={transform} className={`item item-${cls}`}>
       {body}
-      <foreignObject width={it.w} height={it.h}>
+      <foreignObject width={w} height={h}>
         {editing ? (
           <textarea
-            className={`item-text item-text-${it.type} editing`}
-            style={it.type === "text" ? { color: it.color } : undefined}
-            value={it.text}
+            className={`item-text item-text-${cls} editing`}
+            style={isText ? { color: it.color } : undefined}
+            value={it.content}
             autoFocus
             onFocus={(e) => e.currentTarget.select()}
-            onChange={(e) => onText(id, { text: e.target.value.slice(0, 2000) })}
+            onChange={(e) => onText(id, { content: e.target.value.slice(0, 2000) })}
             onBlur={onStopEditing}
             onKeyDown={(e) => {
               if (e.key === "Escape") e.currentTarget.blur();
             }}
           />
         ) : (
-          <div className={`item-text item-text-${it.type}`} style={it.type === "text" ? { color: it.color } : undefined}>
-            {it.text || (it.type === "text" ? <span className="placeholder">Text</span> : null)}
+          <div className={`item-text item-text-${cls}`} style={isText ? { color: it.color } : undefined}>
+            {it.content || (isText ? <span className="placeholder">Text</span> : null)}
           </div>
         )}
       </foreignObject>
