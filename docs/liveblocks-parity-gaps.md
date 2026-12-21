@@ -81,7 +81,7 @@ Used today by the preview's "false backend" (`src/preview/liveblocks-false-backe
 | # | Liveblocks server API used | Here today | Gap |
 |---|---|---|---|
 | C1 | `identifyUser(userId, { userInfo })`: the token carries identity; **the server** decides room access | ❌ access is written into each token (`perms`) by `/api/auth` | Server-side permission resolution from a room registry |
-| C2 | `getOrCreateRoom(id, { defaultAccesses, metadata })`, `updateRoom` (`usersAccesses`), `deleteRoom`, `getRooms` (paged) | ❌ rooms exist implicitly; no registry, accesses or metadata | Rooms table + admin REST, authenticated with a **server-only** secret |
+| C2 | `getOrCreateRoom(id, { defaultAccesses, metadata })`, `updateRoom` (`usersAccesses`), `deleteRoom`, `getRooms` (paged) | ✅ rooms table + `/api/rooms` admin API behind `ADMIN_SECRET` (`server/src/rooms-db.ts`, `admin-api.ts`); identity tokens resolve access from it. No `groupsAccesses` | Ported from core-workspace `server/collab`; see README "Room registry and admin API" |
 | C3 | `getStorageDocument(roomId, 'json')`: plain JSON, used by the room-list export and `roomJsonToTemplate` | 🟨 `GET /api/rooms/:room/storage` returns **typed** JSON only (`server/src/http.ts`) | Add a plain-JSON format option |
 | C4 | Storage import during migration | ✅ `POST /api/rooms/:room/storage` (typed JSON, replaces whole storage) | Use it in a migration tool |
 | C5 | Migration: rooms, permissions, metadata, storage, threads | ❌ | Tool that reads Liveblocks (secret key, server side) and writes here; threads wait for phase 4 |
@@ -119,6 +119,8 @@ The failure modes the budget avoids also differ here: the message size limit is 
 ### R3. Room-full retry needs a limit to exist
 
 🟡 core-workspace's room-full retry (close code 4005, 20–40 s backoff) only happens when a room has a connection limit. This server has none. Either add an optional `MAX_CONNECTIONS_PER_ROOM` (A8) or drop that path during adaptation.
+
+Update: the server now has `MAX_CONNECTIONS_PER_ROOM` (default 0, no limit) and refuses with the auth-failure reason `room-full`, as core-workspace's local `server/collab` does. That is a reason string, not close code 4005. The SDK's retry for it is still to build.
 
 ### R4. Rule-violation reset swaps the document
 

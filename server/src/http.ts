@@ -1,23 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Extension, Hocuspocus } from "@hocuspocus/server";
+import { HttpError, handleRoomsRequest, hasAdminSecret, matchRoomsPath } from "./admin-api.ts";
 import { type Access, AuthError, issueToken, resolveAccess, toPermission, verifyToken } from "./auth.ts";
 import { config } from "./config.ts";
 import { DEMO_USERS } from "./demo-users.ts";
 import { parseStorage, storageToPlainLson, writeStorage } from "./doc-json.ts";
+import { type RoomsDb, registryAccess } from "./rooms-db.ts";
 
 const ROOM_ID_RE = /^[\w:.-]{1,128}$/;
 const MAX_AUTH_BODY_BYTES = 8 * 1024;
 const MAX_STORAGE_BODY_BYTES = 1024 * 1024;
 const STORAGE_PATH_RE = /^\/api\/rooms\/([^/]+)\/storage$/;
-
-class HttpError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+/** Everything under /api/rooms that is not a room's storage belongs to the admin API. */
+const ROOMS_PREFIX_RE = /^\/api\/rooms(\/|$)/;
 
 function corsHeaders(origin: string | undefined): Record<string, string> {
   if (!origin || !config.allowedOrigins.includes(origin)) return {};
@@ -25,7 +20,7 @@ function corsHeaders(origin: string | undefined): Record<string, string> {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Headers": "content-type, authorization",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     Vary: "Origin",
   };
 }
@@ -34,14 +29,14 @@ function sendJson(
   req: IncomingMessage,
   res: ServerResponse,
   status: number,
-  body: unknown,
+  body?: unknown,
 ) {
   res.writeHead(status, {
-    "Content-Type": "application/json",
+    ...(body === undefined ? {} : { "Content-Type": "application/json" }),
     "Cache-Control": "no-store",
     ...corsHeaders(req.headers.origin),
   });
-  res.end(JSON.stringify(body));
+  res.end(body === undefined ? undefined : JSON.stringify(body));
 }
 
 async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
@@ -66,20 +61,16 @@ async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<
 /**
  * POST /api/auth  { room, user }  ->  { token }
  *
- * Equivalent of the `/api/liveblocks-auth` endpoint you host yourself.
- * The token is scoped to the single requested room.
+ * Equivalent of the `/api/liveblocks-auth` endpoint you host yourself, with
+ * `prepareSession`: an access token scoped to the single requested room.
  */
 async function handleAuth(req: IncomingMessage, res: ServerResponse) {
   const body = await readJson(req, MAX_AUTH_BODY_BYTES);
   const room = body.room;
-  const userId = body.user;
   if (typeof room !== "string" || !ROOM_ID_RE.test(room)) {
     throw new HttpError(400, "Invalid room id");
   }
-  if (typeof userId !== "string") throw new HttpError(400, "Missing user");
-
-  const user = DEMO_USERS.get(userId);
-  if (!user) throw new HttpError(401, "Unknown user");
+  const user = demoUser(body.user);
 
   const access = resolveAccess(user.perms, room);
   if (!access) throw new HttpError(403, "No access to this room");
@@ -88,8 +79,36 @@ async function handleAuth(req: IncomingMessage, res: ServerResponse) {
   sendJson(req, res, 200, { token });
 }
 
-/** Check `Authorization: Bearer <token>` (from /api/auth) grants at least `need` on `room`. */
-async function requireAccess(req: IncomingMessage, room: string, need: Access) {
+function demoUser(userId: unknown) {
+  if (typeof userId !== "string") throw new HttpError(400, "Missing user");
+  const user = DEMO_USERS.get(userId);
+  if (!user) throw new HttpError(401, "Unknown user");
+  return user;
+}
+
+/**
+ * POST /api/identify  { user }  ->  { token }
+ *
+ * The same, with `identifyUser`: an identity token with no permissions in it.
+ * Each room's registry entry (see the admin API) decides what the user may do.
+ */
+async function handleIdentify(req: IncomingMessage, res: ServerResponse) {
+  const user = demoUser((await readJson(req, MAX_AUTH_BODY_BYTES)).user);
+  sendJson(req, res, 200, { token: await issueToken(user, null, user.roles) });
+}
+
+/**
+ * Check `Authorization: Bearer <token>` grants at least `need` on `room`: a room token
+ * (from /api/auth or /api/identify), or the admin secret.
+ */
+async function requireAccess(
+  req: IncomingMessage,
+  room: string,
+  need: Access,
+  rooms: RoomsDb,
+  adminSecret: string | null,
+) {
+  if (hasAdminSecret(req, adminSecret)) return;
   const match = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
   if (!match) throw new HttpError(401, "Missing bearer token");
   let session;
@@ -99,7 +118,12 @@ async function requireAccess(req: IncomingMessage, room: string, need: Access) {
     if (err instanceof AuthError) throw new HttpError(401, err.reason);
     throw err;
   }
-  const access = resolveAccess(session.perms, room);
+  const access = session.perms
+    ? resolveAccess(session.perms, room)
+    : registryAccess(
+        rooms.get(room) ?? { defaultAccesses: rooms.newRoomAccesses, usersAccesses: {} },
+        session.user.id,
+      );
   if (!access || (need === "write" && access !== "write")) {
     throw new HttpError(403, need === "write" ? "No write access to this room" : "No access to this room");
   }
@@ -109,11 +133,17 @@ async function requireAccess(req: IncomingMessage, room: string, need: Access) {
  * GET  /api/rooms/:room/storage  ->  the room's Live storage, Liveblocks' typed JSON
  * POST /api/rooms/:room/storage  { liveblocksType: "LiveObject", data }  ->  replaces it
  *
- * Bearer token from /api/auth: read access to export, write access to import.
+ * Bearer room token: read access to export, write access to import. The admin secret may do both.
  * An import replaces the whole storage (keys it doesn't name are deleted) and
  * reaches connected clients through normal sync.
  */
-async function handleStorage(req: IncomingMessage, res: ServerResponse, instance: Hocuspocus, rawRoom: string) {
+async function handleStorage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  instance: Hocuspocus,
+  rawRoom: string,
+  opts: HttpOptions,
+) {
   let room: string;
   try {
     room = decodeURIComponent(rawRoom);
@@ -122,7 +152,7 @@ async function handleStorage(req: IncomingMessage, res: ServerResponse, instance
   }
   if (!ROOM_ID_RE.test(room)) throw new HttpError(400, "Invalid room id");
   const isImport = req.method === "POST";
-  await requireAccess(req, room, isImport ? "write" : "read");
+  await requireAccess(req, room, isImport ? "write" : "read", opts.rooms, opts.adminSecret);
 
   if (!isImport) {
     // A room that is open already: read it as is, without a store round trip.
@@ -149,18 +179,28 @@ async function handleStorage(req: IncomingMessage, res: ServerResponse, instance
   }
 }
 
-export function httpExtension(): Extension {
+export interface HttpOptions {
+  rooms: RoomsDb;
+  /** Bearer secret for the admin API; `null` turns it off. */
+  adminSecret: string | null;
+}
+
+export function httpExtension(opts: HttpOptions): Extension {
   return {
     extensionName: "http-api",
     async onRequest({ request, response, instance }) {
-      const { pathname } = new URL(request.url ?? "/", "http://localhost");
+      const url = new URL(request.url ?? "/", "http://localhost");
+      const { pathname } = url;
       const method = request.method ?? "GET";
       const storageRoom = STORAGE_PATH_RE.exec(pathname)?.[1];
+      const isRooms = method !== "OPTIONS" && ROOMS_PREFIX_RE.test(pathname) && storageRoom === undefined;
 
       const route =
         (method === "GET" && pathname === "/health" && "health") ||
         (method === "POST" && pathname === "/api/auth" && "auth") ||
+        (method === "POST" && pathname === "/api/identify" && "identify") ||
         ((method === "GET" || method === "POST") && storageRoom !== undefined && "storage") ||
+        (isRooms && "rooms") ||
         (method === "OPTIONS" && pathname.startsWith("/api/") && "preflight") ||
         null;
       if (!route) return; // not ours: Hocuspocus default response
@@ -170,7 +210,15 @@ export function httpExtension(): Extension {
         else if (route === "preflight") {
           response.writeHead(204, corsHeaders(request.headers.origin));
           response.end();
-        } else if (route === "storage") await handleStorage(request, response, instance, storageRoom!);
+        } else if (route === "storage") await handleStorage(request, response, instance, storageRoom!, opts);
+        else if (route === "rooms") {
+          if (!opts.adminSecret) throw new HttpError(503, "Admin API is off: set ADMIN_SECRET");
+          if (!hasAdminSecret(request, opts.adminSecret)) throw new HttpError(401, "Admin secret required");
+          const matched = matchRoomsPath(pathname);
+          if (!matched) throw new HttpError(404, "Not found");
+          const result = await handleRoomsRequest(request, url, matched.roomId, instance, opts.rooms);
+          sendJson(request, response, result.status, result.body);
+        } else if (route === "identify") await handleIdentify(request, response);
         else await handleAuth(request, response);
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;

@@ -10,6 +10,7 @@ import {
 } from "../../sdk/src/protocol.ts";
 import { AuthError, type Access, resolveAccess, verifyToken } from "./auth.ts";
 import { CommandError } from "./rules/commands.ts";
+import { MAX_ROOM_NAME_LENGTH, type RoomsDb, registryAccess } from "./rooms-db.ts";
 import { GuardRunner } from "./rules/guard.ts";
 import { rulesFor } from "./rules/index.ts";
 
@@ -91,23 +92,54 @@ async function runCommand(
   }
 }
 
+export interface RealtimeOptions {
+  rooms: RoomsDb;
+  /** Connections one room accepts before refusing more with `room-full`. 0 = no limit. */
+  maxConnectionsPerRoom: number;
+}
+
 /**
  * The Liveblocks-like behaviour, as a Hocuspocus extension:
- *  - onAuthenticate        verify the token, map room permissions to read-only/read-write
+ *  - onAuthenticate        verify the token, decide access (token or room registry), room cap
  *  - beforeSync            room rules: reject client updates that break them (see rules/)
  *  - beforeHandleAwareness stamp verified identity onto presence, block spoofing
  *  - onStateless           authorize + relay broadcast events; run server-side commands
  */
-export function realtimeExtension(): Extension<Ctx> {
+export function realtimeExtension({ rooms, maxConnectionsPerRoom }: RealtimeOptions): Extension<Ctx> {
   const guards = new GuardRunner();
 
   return {
     extensionName: "realtime",
 
-    async onAuthenticate({ token, documentName, connectionConfig }) {
+    async onAuthenticate({ token, documentName, connectionConfig, instance }) {
       const session = await verifyToken(token);
-      const access = resolveAccess(session.perms, documentName);
+      if (
+        documentName.length === 0 ||
+        documentName.length > MAX_ROOM_NAME_LENGTH ||
+        rooms.deleting.has(documentName)
+      ) {
+        throw new AuthError("forbidden");
+      }
+
+      // An access token carries its own permissions and the registry is not consulted (as in
+      // Liveblocks). An identity token gets what the room's registry entry grants this user; a
+      // room nobody registered yet is judged by the accesses it would be created with.
+      const access = session.perms
+        ? resolveAccess(session.perms, documentName)
+        : registryAccess(
+            rooms.get(documentName) ?? { defaultAccesses: rooms.newRoomAccesses, usersAccesses: {} },
+            session.user.id,
+          );
       if (!access) throw new AuthError("forbidden");
+
+      const connected = instance.documents.get(documentName)?.getConnectionsCount() ?? 0;
+      if (maxConnectionsPerRoom > 0 && connected >= maxConnectionsPerRoom) {
+        throw new AuthError("room-full");
+      }
+
+      // Only an admitted connection registers a room, so a refused one leaves no trace.
+      rooms.ensure(documentName);
+      rooms.markConnected(documentName);
 
       connectionConfig.readOnly = access === "read";
       // Returned values are merged into the connection context.

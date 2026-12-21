@@ -19,7 +19,7 @@ Needs Node 22+ (tested on 24).
 ```powershell
 npm install
 npm run dev        # server on :1234, demo on http://localhost:5173
-npm test           # 41 end-to-end tests (real server, temp SQLite file)
+npm test           # 61 end-to-end tests (real server, temp SQLite file)
 npm run typecheck
 ```
 
@@ -82,7 +82,9 @@ server rejects it, nobody else sees it, and Bob's copy resets to the server's st
 | Liveblocks | Here | Where |
 |---|---|---|
 | Room | A Hocuspocus document; room id = document name | |
-| `authEndpoint` + access tokens | `POST /api/auth` returns a room-scoped HS256 JWT (permissions and roles). Hocuspocus `onAuthenticate` verifies it and maps `room:read` to a read-only connection | `server/src/http.ts`, `auth.ts`, `realtime.ts` |
+| `authEndpoint` + access tokens (`prepareSession`) | `POST /api/auth` returns a room-scoped HS256 JWT (permissions and roles). Hocuspocus `onAuthenticate` verifies it and maps `room:read` to a read-only connection | `server/src/http.ts`, `auth.ts`, `realtime.ts` |
+| ID tokens (`identifyUser`) | `POST /api/identify` returns a JWT with identity and roles but no permissions. The room registry decides access | `server/src/http.ts`, `rooms-db.ts`, `realtime.ts` |
+| `getRooms`, `getOrCreateRoom`, `updateRoom`, `deleteRoom` (Node SDK / REST) | Room admin API under `/api/rooms`, behind a server-only `ADMIN_SECRET`. See [Room registry and admin API](#room-registry-and-admin-api) | `server/src/admin-api.ts`, `rooms-db.ts` |
 | Presence (`useMyPresence`, `useOthers`, `useSelf`) | Yjs awareness. The server overwrites `user` with the verified identity | `sdk/src/room.ts`, `server/src/realtime.ts` |
 | Storage (`LiveObject` / `LiveList` / `LiveMap`, `initialStorage`, `useStorage(selector)`, `useMutation(({ storage }) => …)`) | Same names and shapes, built on `Y.Map` / `Y.Array` under one top-level `Y.Map` named `storage`. See [Live storage](#live-storage) | `sdk/src/live.ts`, `room.ts`, `react.ts` |
 | (lower level) | Top-level `Y.Array` / `Y.Map` by name: `useStorageArray`, `useStorageMap`. The to-do list uses these | `sdk/src/react.ts` |
@@ -258,6 +260,65 @@ remounts on a reset**, so keep app-level state (like the toast list in the demo)
   `server/src/rules/` and registering it. There is no schema language and no admin UI.
 - 🔴 **Rejections are logged to the console only.** No audit trail, metrics or alerting.
 
+## Room registry and admin API
+
+Ported from core-workspace's `server/collab` (its local room manager), and hardened for use beyond
+localhost. Tests: `server/test/rooms.test.ts`.
+
+**Registry.** A `rooms` table sits next to the SQLite extension's `documents` table, on the same
+handle. Each room has `id`, `createdAt`, `lastConnectionAt`, `metadata` (string or string-array
+values), `defaultAccesses` and `usersAccesses`. A room is registered by the admin API or on its first
+**admitted** connection; a refused connection leaves no row.
+
+**Who decides access** depends on the token, as in Liveblocks:
+
+- **Access token** (`/api/auth`, has `perms`): the token decides. The registry is not consulted.
+- **Identity token** (`/api/identify`, no `perms`): the registry decides. The user gets the more
+  permissive of the room's `defaultAccesses` and their own `usersAccesses` entry. `room:write` or
+  `*:write` → read-write; `room:read` or `*:read` → read-only; anything else grants nothing.
+  A room not registered yet is judged by `NEW_ROOM_ACCESSES` (default `room:write`, so open).
+
+**Room limit.** `MAX_CONNECTIONS_PER_ROOM` (default 0, no limit) refuses further connections with the
+reason `room-full`. The count is taken at authentication, so two connections arriving together can
+both get in. The SDK shows `room-full` as status `forbidden`, with `getAuthError() === "room-full"`; it
+does not yet retry on its own (parity doc A8).
+
+**Admin API.** Every call needs `Authorization: Bearer <ADMIN_SECRET>`. Without `ADMIN_SECRET`
+set, the API answers 503. Never send this secret to a browser.
+
+| Call | Does |
+|---|---|
+| `GET /api/rooms?startingAfter=&limit=` | Pages in id order: `{ data, nextCursor }` (limit 1–1000, default 100) |
+| `GET /api/rooms/:id` | The room, or 404 |
+| `PUT /api/rooms/:id` `{ metadata?, defaultAccesses? }` | Creates it if missing; an existing room comes back unchanged |
+| `PATCH /api/rooms/:id` `{ metadata?, defaultAccesses?, usersAccesses? }` | Merges; a `null` value removes that key or user. Drops everyone in the room so they reconnect under the new rules |
+| `DELETE /api/rooms/:id` | Drops everyone, waits for the document to unload, removes the room and its stored document. 204 |
+
+The admin secret also works on `GET`/`POST /api/rooms/:id/storage`, for migrations.
+
+Differences from core-workspace's version:
+
+- 🟢 Signed tokens instead of its unsigned JSON identity, and an admin secret instead of an open API.
+- 🟢 One SQLite handle for both tables. Its two handles split `:memory:` into two databases, so a
+  delete there could not reach the document.
+- 🟢 **Its PATCH and DELETE did not make clients reconnect.** `instance.closeConnections()` sends a
+  document-level close. The provider then marks itself unauthenticated but keeps the socket open and
+  never authenticates again (checked in `@hocuspocus/provider` 4.11). Here the server closes the
+  socket, so the provider reconnects and authenticates again. Other rooms on the same socket reconnect too.
+- 🟢 New connections are refused while a room is being deleted. Without that, the provider's immediate
+  reconnect reloads the document and the delete times out.
+- Not ported: its `storage-json.ts` (core-workspace's board template shape). This repo's storage
+  export (Liveblocks typed JSON) stays.
+
+Limits:
+
+- 🔴 **A deleted room can come back.** A client that still holds the room can enter it again and its
+  local copy syncs back. With identity tokens, set `NEW_ROOM_ACCESSES=` (empty) so unregistered rooms are
+  closed; the delete then sticks (tested). An access token for a matching pattern can always recreate it.
+- 🟡 `metadata` and permission strings are stored as given. Unknown permission strings (for example
+  `comments:write`) are kept but grant nothing, because comments are not built.
+- 🟡 Groups (`groupsAccesses`) are not supported.
+
 ## What the server enforces (and the tests prove)
 
 Each of these has a test. For the older items I confirmed each test fails when the protection is removed.
@@ -292,12 +353,14 @@ Be clear-eyed about these before calling it an "alternative":
 
 - **Comments / threads, notifications, inbox, mentions.** Not built. These are separate Liveblocks
   products and a large part of the surface.
-- **REST API and webhooks** (for example "room storage changed", server-side mutation, user-joined events).
-  Hocuspocus has the hooks (`onChange`, `onStoreDocument`, `DirectConnection`), but none of it is wired up here.
+- **Webhooks and most of the REST API** (for example "room storage changed", server-side mutation, user-joined events).
+  Room management and storage import/export exist (see [Room registry and admin API](#room-registry-and-admin-api)).
+  Hocuspocus has the hooks for the rest (`onChange`, `onStoreDocument`, `DirectConnection`), but none of it is wired up here.
 - **Rules beyond the to-do demo.** The rules layer is a working pattern for one governed array, not a
   general policy engine. See the limits above.
 - **Rate limiting and quotas.** Only size caps. Nothing stops a client flooding presence, events or commands.
-- **Token revocation.** Tokens last 1 hour. Removing someone's access or role takes effect at their next (re)connect.
+- **Token revocation.** Tokens last 1 hour. With access tokens, removing someone's access or role takes effect
+  at their next (re)connect. With identity tokens, a registry change via `PATCH /api/rooms/:id` applies at once.
 - **Horizontal scale.** One Node process and one SQLite file. Hocuspocus has a Redis extension for
   multi-instance, which I didn't try. Use a real database (Postgres) for production.
 - **Offline persistence in the browser** (IndexedDB). Edits made while offline survive only as long as the tab does.
@@ -332,13 +395,15 @@ Be clear-eyed about these before calling it an "alternative":
 ## Layout
 
 ```
-server/   Hocuspocus server: auth, HTTP endpoint, presence/event hooks, rules (guard + commands), SQLite, e2e tests
+server/   Hocuspocus server: auth, HTTP endpoints, room registry + admin API, presence/event hooks, rules (guard + commands), SQLite, e2e tests
 sdk/      Client SDK (framework-free Room + React bindings), shared wire protocol
 demo/     Vite + React demo (LiveObject project card, cursors, approval workflow, reactions, Tiptap editor)
 ```
 
 Configuration (environment variables): `PORT` (1234), `DB_PATH`, `AUTH_SECRET`, `ALLOWED_ORIGINS`
-(browser origins allowed to call `/api/auth`; default is the Vite dev origin), `LOG_EVENTS`
+(browser origins allowed to call `/api/auth`; default is the Vite dev origin), `ADMIN_SECRET`
+(turns on the room admin API), `MAX_CONNECTIONS_PER_ROOM` (0 = no limit), `NEW_ROOM_ACCESSES`
+(`room:write`; empty = unregistered rooms are closed to identity tokens), `LOG_EVENTS`
 (lifecycle log via the Hocuspocus Logger extension; on except in production, `0` turns it off) and
 `LOG_CHANGES` (`1` also logs every document update; noisy).
 Demo build-time: `VITE_COLLAB_HTTP_URL`, `VITE_COLLAB_WS_URL`.
