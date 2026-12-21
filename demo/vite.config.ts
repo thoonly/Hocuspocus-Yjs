@@ -1,4 +1,5 @@
 import react from "@vitejs/plugin-react";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 
@@ -8,6 +9,9 @@ const REACT18_DIR = fileURLToPath(new URL("../compat/react18/node_modules/", imp
 
 export default defineConfig(({ mode }) => {
   const react18 = mode === "react18";
+  if (react18 && !existsSync(`${REACT18_DIR}react-dom`)) {
+    throw new Error("React 18 is not installed in compat/react18. Run `npm run setup:react18` at the repo root first.");
+  }
   return {
     plugins: [react()],
     resolve: {
