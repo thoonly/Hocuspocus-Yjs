@@ -5,6 +5,7 @@ import { type Access, AuthError, issueToken, resolveAccess, toPermission, verify
 import { config } from "./config.ts";
 import { DEMO_USERS } from "./demo-users.ts";
 import { parseStorage, storageToPlainLson, writeStorage } from "./doc-json.ts";
+import { isDocsPath, sendDocs } from "./docs.ts";
 import { type RoomsDb, registryAccess } from "./rooms-db.ts";
 
 const ROOM_ID_RE = /^[\w:.-]{1,128}$/;
@@ -202,6 +203,8 @@ export interface HttpOptions {
   rooms: RoomsDb;
   /** Bearer secret for the admin API; `null` turns it off. */
   adminSecret: string | null;
+  /** Serve Swagger UI at /docs and the description at /openapi.json. */
+  apiDocs: boolean;
 }
 
 export function httpExtension(opts: HttpOptions): Extension {
@@ -216,6 +219,7 @@ export function httpExtension(opts: HttpOptions): Extension {
 
       const route =
         (method === "GET" && pathname === "/health" && "health") ||
+        (opts.apiDocs && method === "GET" && isDocsPath(pathname) && "docs") ||
         (method === "POST" && pathname === "/api/auth" && "auth") ||
         (method === "POST" && pathname === "/api/identify" && "identify") ||
         ((method === "GET" || method === "POST") && storageRoom !== undefined && "storage") ||
@@ -226,6 +230,7 @@ export function httpExtension(opts: HttpOptions): Extension {
 
       try {
         if (route === "health") sendJson(request, response, 200, { ok: true });
+        else if (route === "docs") sendDocs(response, pathname);
         else if (route === "preflight") {
           response.writeHead(204, corsHeaders(request.headers.origin));
           response.end();

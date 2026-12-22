@@ -47,6 +47,8 @@ export interface CollabServerOptions {
   adminSecret?: string | null;
   /** `defaultAccesses` of a room created without saying otherwise. Default: config.newRoomAccesses. */
   newRoomAccesses?: RoomAccesses;
+  /** Swagger UI at /docs. Default: config.apiDocs. */
+  apiDocs?: boolean;
 }
 
 export function createCollabServer(opts: CollabServerOptions = {}) {
@@ -78,6 +80,7 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
       httpExtension({
         rooms,
         adminSecret: opts.adminSecret === undefined ? config.adminSecret : opts.adminSecret,
+        apiDocs: opts.apiDocs ?? config.apiDocs,
       }),
       realtimeExtension({
         rooms,

@@ -77,6 +77,13 @@ To see the rules at work: as `bob`, add an item and press **Submit**; as `alice`
 Then as `bob`, press **Try to cheat**. It edits the Yjs document directly to approve an item. The
 server rejects it, nobody else sees it, and Bob's copy resets to the server's state.
 
+## API docs (Swagger)
+
+With the server running, open <http://localhost:1234/docs> for Swagger UI over every HTTP route.
+The OpenAPI description is at `/openapi.json` and is written by hand in `server/src/openapi.ts`:
+change it together with the routes. On by default, off when `NODE_ENV=production`
+(`API_DOCS=0` / `1` overrides).
+
 ## How it maps to Liveblocks
 
 | Liveblocks | Here | Where |
