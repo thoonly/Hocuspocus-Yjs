@@ -5,36 +5,46 @@ import { USER, client } from "../collab.ts";
 export { USER };
 export const ROOM_ID = new URLSearchParams(location.search).get("room") ?? "demo-board";
 
-export type ItemType = "sticky" | "rect" | "ellipse" | "text" | "stroke";
+export type EntityType = "PostIt" | "Rectangle" | "Ellipse" | "Text" | "Stroke";
+
+/** Side of a PostIt at scale 1, in world units. PostIts have no `size`. */
+export const POSTIT_SIZE = 200;
 
 /**
- * One thing on the board. Positions are in world units (the board is infinite;
- * each viewer has their own pan/zoom), so items and cursors line up for everyone.
+ * One thing on the board, stored in `meshList` under its id. Positions are in
+ * world units (the board is infinite; each viewer has their own pan/zoom), so
+ * entities and cursors line up for everyone.
  *
- * Each item is its own LiveObject: concurrent edits to *different* fields merge
- * (one person moves a sticky while another types in it); the same field is
- * last-writer-wins.
+ * Each entity is its own LiveObject: concurrent edits to *different* fields
+ * merge (one person moves a PostIt while another types in it); the same field
+ * is last-writer-wins. Exported as Liveblocks' typed JSON this looks like:
+ *
+ *   { "liveblocksType": "LiveObject", "data": { "entityType": "PostIt", "position": [76, 77], ... } }
  */
-export type ItemData = {
-  type: ItemType;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  /** Fill for stickies/shapes, ink for strokes and text. */
+export type EntityData = {
+  entityType: EntityType;
+  /** Same as its key in `meshList`. */
+  id: string;
+  /** Fill for PostIts/shapes, ink for strokes and text. */
   color: string;
-  text: string;
+  content: string;
+  /** Rendered size = base size × scale. Resizing a PostIt changes this. */
+  scale: number;
+  /** Top-left corner [x, y], world units. */
+  position: [number, number];
   /** Stacking order: higher is in front. */
-  z: number;
-  /** Who created it (a UI label set by the client, not verified). */
-  by: string;
-  /** Strokes only: flat [x0, y0, x1, y1, ...] relative to (x, y). */
+  order: number;
+  /** Who created it and when (a UI label set by the client, not verified). */
+  created: { userId: string; date: string };
+  /** Base size [w, h] of everything but PostIts (those are POSTIT_SIZE square). */
+  size?: [number, number];
+  /** Strokes only: flat [x0, y0, x1, y1, ...] relative to `position`. */
   points?: number[];
   /** Strokes only. */
   strokeWidth?: number;
 };
 
-export type Item = Readonly<ItemData>;
+export type Entity = Readonly<EntityData>;
 export type Point = { x: number; y: number };
 
 export type BoardPresence = {
@@ -45,18 +55,18 @@ export type BoardPresence = {
    * Only the latest points are sent: presence is capped at 8 KiB per user.
    */
   drawing: { color: string; width: number; points: number[] } | null;
-  /** Id of the item this user has selected, shown to others as a coloured outline. */
+  /** Id of the entity this user has selected, shown to others as a coloured outline. */
   selection: string | null;
 };
 
 export type BoardStorage = {
   title: string;
-  items: LiveMap<string, LiveObject<ItemData>>;
+  meshList: LiveMap<string, LiveObject<EntityData>>;
 };
 
 export const initialStorage = (): BoardStorage => ({
   title: "Untitled board",
-  items: new LiveMap<string, LiveObject<ItemData>>(),
+  meshList: new LiveMap<string, LiveObject<EntityData>>(),
 });
 
 export const {

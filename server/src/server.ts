@@ -1,15 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
-import { SQLite } from "@hocuspocus/extension-sqlite";
+import { Logger } from "@hocuspocus/extension-logger";
+import { SQLite, schema as documentsSchema } from "@hocuspocus/extension-sqlite";
 import { Server } from "@hocuspocus/server";
+import Database from "better-sqlite3";
 import { config } from "./config.ts";
+import { logDocumentsExtension } from "./doc-json.ts";
 import { httpExtension } from "./http.ts";
 import { type Ctx, realtimeExtension } from "./realtime.ts";
+import { type RoomAccesses, openRoomsDb } from "./rooms-db.ts";
 
-/** The stock extension never closes its handle; do it on shutdown (after rooms are stored). */
-class ClosingSQLite extends SQLite {
+/**
+ * The stock extension opens its own handle in `onConfigure` and never closes it. This one uses
+ * the handle the room registry shares (so `:memory:` is one database, and deleting a room can
+ * drop its document), and closes it on shutdown, after rooms are stored.
+ */
+class SharedSQLite extends SQLite {
+  constructor(private readonly handle: Database.Database) {
+    super({ database: handle.name });
+  }
+  async onConfigure() {
+    this.db = this.handle;
+  }
   async onDestroy() {
-    this.db?.close();
+    this.handle.close();
   }
 }
 
@@ -18,28 +32,56 @@ export interface CollabServerOptions {
   /** SQLite file, or ":memory:". */
   dbPath?: string;
   quiet?: boolean;
+  /** Print each room as JSON when it is stored. Default: config.logDocuments, and never when quiet. */
+  logDocuments?: boolean;
+  /** Log lifecycle events (load, store, connect, disconnect, HTTP). Default: config.logEvents, and never when quiet. */
+  logEvents?: boolean;
   stopOnSignals?: boolean;
+  /** Largest WebSocket message in bytes (ws maxPayload). Default: config.maxMessageBytes. */
+  maxMessageBytes?: number;
+  /** Connections per room before `room-full`; 0 = no limit. Default: config.maxConnectionsPerRoom. */
+  maxConnectionsPerRoom?: number;
+  /** Bearer secret for the room admin API; `null` turns it off. Default: config.adminSecret. */
+  adminSecret?: string | null;
+  /** `defaultAccesses` of a room created without saying otherwise. Default: config.newRoomAccesses. */
+  newRoomAccesses?: RoomAccesses;
 }
 
 export function createCollabServer(opts: CollabServerOptions = {}) {
   const dbPath = opts.dbPath ?? config.dbPath;
+  const quiet = opts.quiet ?? false;
+  const logDocuments = opts.logDocuments ?? (config.logDocuments && !quiet);
+  const logEvents = opts.logEvents ?? (config.logEvents && !quiet);
   if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+  const db = new Database(dbPath);
+  db.exec(documentsSchema);
+  const rooms = openRoomsDb(db, opts.newRoomAccesses ?? config.newRoomAccesses);
 
   return new Server<Ctx>({
     name: "collab-poc",
     port: opts.port ?? config.port,
-    quiet: opts.quiet ?? false,
+    quiet,
     stopOnSignals: opts.stopOnSignals ?? true,
     // Persist at most every 1s after a change (and at least every 5s while busy).
     // A room is also stored immediately when its last client leaves.
     debounce: 1000,
     maxDebounce: 5000,
     // Applies before authentication: caps what an anonymous socket can make us buffer.
-    websocketOptions: { maxPayload: 2 * 1024 * 1024 },
+    websocketOptions: { maxPayload: opts.maxMessageBytes ?? config.maxMessageBytes },
     extensions: [
-      new ClosingSQLite({ database: dbPath }),
-      httpExtension(),
-      realtimeExtension(),
+      // First, so its onRequest line prints before httpExtension ends the hook chain.
+      ...(logEvents ? [new Logger({ onChange: config.logChanges })] : []),
+      new SharedSQLite(db),
+      httpExtension({
+        rooms,
+        adminSecret: opts.adminSecret === undefined ? config.adminSecret : opts.adminSecret,
+      }),
+      realtimeExtension({
+        rooms,
+        maxConnectionsPerRoom: opts.maxConnectionsPerRoom ?? config.maxConnectionsPerRoom,
+      }),
+      ...(logDocuments ? [logDocumentsExtension()] : []),
     ],
   });
 }

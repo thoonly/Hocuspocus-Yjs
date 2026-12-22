@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "react": ["../compat/react18/node_modules/@types/react"],
+      "react/*": ["../compat/react18/node_modules/@types/react/*"],
+      "react-dom": ["../compat/react18/node_modules/@types/react-dom"],
+      "react-dom/*": ["../compat/react18/node_modules/@types/react-dom/*"]
+    }
+  }
+}

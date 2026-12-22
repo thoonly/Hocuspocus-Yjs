@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "concurrently -n server,demo -c blue,green \"npm run dev -w server\" \"npm run dev -w demo\"",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w sdk && npm run typecheck -w demo",
-    "test": "npm run test -w server"
+    "test": "npm run test -w server",
+    "setup:react18": "cd compat/react18 && npm ci",
+    "typecheck:react18": "npm run typecheck:react18 -w sdk && npm run typecheck:react18 -w demo",
+    "dev:react18": "concurrently -n server,demo -c blue,green \"npm run dev -w server\" \"npm run dev:react18 -w demo\""
   },
   "devDependencies": {
     "concurrently": "^9.0.0",

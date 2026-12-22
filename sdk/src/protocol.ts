@@ -13,6 +13,9 @@ export type Json =
 
 export type JsonObject = { [key: string]: Json | undefined };
 
+/** Name of the top-level Y.Map that holds the LiveObject storage root. */
+export const STORAGE_ROOT = "storage";
+
 /** Same idea as Liveblocks' `room:read` / `room:write`. */
 export type Permission = "room:read" | "room:write";
 
@@ -84,7 +87,7 @@ export const RULE_VIOLATION_PREFIX = "rule-violation: ";
 export const CLOSE_RULE_VIOLATION = 4422;
 
 /** Reasons the server can give when it refuses a connection. */
-export type AuthFailureReason = "token-invalid" | "token-expired" | "forbidden";
+export type AuthFailureReason = "token-invalid" | "token-expired" | "forbidden" | "room-full";
 
 export const LIMITS = {
   /** Max size of a broadcast event payload, in bytes. */

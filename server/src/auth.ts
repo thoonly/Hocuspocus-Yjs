@@ -17,7 +17,11 @@ export type Access = "read" | "write";
 
 export interface Session {
   user: SessionUser;
-  perms: RoomPermissions;
+  /**
+   * Room permissions written into the token (an *access token*: the token decides).
+   * `null` for an *identity token*: the server decides from the room registry.
+   */
+  perms: RoomPermissions | null;
   /** Free-form role names from the auth endpoint (e.g. "approver"), used by room rules. */
   roles: string[];
 }
@@ -55,12 +59,17 @@ export function resolveAccess(
   return access;
 }
 
+/**
+ * Signs a token for `user`. With `perms` it is an access token: it grants exactly those rooms,
+ * and the room registry is not consulted. With `perms: null` it is an identity token: it says
+ * who the user is, and each room's registry entry decides what they may do.
+ */
 export async function issueToken(
   user: { id: string; info: UserInfo },
-  perms: RoomPermissions,
+  perms: RoomPermissions | null,
   roles: string[] = [],
 ): Promise<string> {
-  return new SignJWT({ info: user.info, perms, roles })
+  return new SignJWT(perms === null ? { info: user.info, roles } : { info: user.info, perms, roles })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer(config.issuer)
     .setSubject(user.id)
@@ -83,7 +92,7 @@ export async function verifyToken(token: string): Promise<Session> {
   }
 
   const info = payload.info as Partial<UserInfo> | undefined;
-  const perms = payload.perms as RoomPermissions | undefined;
+  const perms = (payload.perms ?? null) as RoomPermissions | null;
   const roles = payload.roles ?? [];
   if (
     !Array.isArray(roles) ||
@@ -97,12 +106,11 @@ export async function verifyToken(token: string): Promise<Session> {
     typeof info?.name !== "string" ||
     typeof info.color !== "string" ||
     !COLOR_RE.test(info.color) ||
-    typeof perms !== "object" ||
-    perms === null
+    (perms !== null && (typeof perms !== "object" || Array.isArray(perms)))
   ) {
     throw new AuthError("token-invalid");
   }
-  for (const granted of Object.values(perms)) {
+  for (const granted of Object.values(perms ?? {})) {
     if (!Array.isArray(granted) || !granted.every((p) => VALID_PERMISSIONS.has(p))) {
       throw new AuthError("token-invalid");
     }

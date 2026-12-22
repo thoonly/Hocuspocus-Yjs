@@ -2,7 +2,8 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { PageNav } from "../components/PageNav.tsx";
 import { Board, INK_COLORS, SHAPE_COLORS, STICKY_COLORS, type Tool } from "./Board.tsx";
 import {
-  type Item,
+  type Entity,
+  type EntityData,
   ROOM_ID,
   RoomProvider,
   USER,
@@ -15,7 +16,7 @@ import {
   useStatus,
   useStorage,
 } from "./collab.ts";
-import { type Camera, fitCamera, toScreen, zoomAt } from "./geometry.ts";
+import { type Camera, bounds, fitCamera, toScreen, zoomAt } from "./geometry.ts";
 
 export function App() {
   return (
@@ -48,7 +49,7 @@ function BoardPage() {
   const room = useRoom();
   const self = useSelf();
   const canWrite = self?.canWrite ?? false;
-  const items = useStorage((root) => root.items);
+  const items = useStorage((root) => root.meshList);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -78,7 +79,7 @@ function BoardPage() {
   }, []);
 
   const list = useMemo(() => (items ? [...items.values()] : []), [items]);
-  const topZ = useMemo(() => list.reduce((m, it) => Math.max(m, it.z), 0), [list]);
+  const topZ = useMemo(() => list.reduce((m, it) => Math.max(m, it.order), 0), [list]);
 
   // First time storage and size are known: frame the content (or centre the origin).
   const framed = useRef(false);
@@ -94,9 +95,9 @@ function BoardPage() {
     [size],
   );
 
-  const deleteItem = useMutation(({ storage }, id: string) => storage.get("items").delete(id), []);
+  const deleteItem = useMutation(({ storage }, id: string) => storage.get("meshList").delete(id), []);
   const patchItem = useMutation(
-    ({ storage }, id: string, patch: Partial<Item>) => storage.get("items").get(id)?.update(patch),
+    ({ storage }, id: string, patch: Partial<EntityData>) => storage.get("meshList").get(id)?.update(patch),
     [],
   );
 
@@ -236,7 +237,7 @@ function BoardPage() {
           item={selectedItem}
           cam={cam}
           onColor={(color) => patchItem(selected!, { color })}
-          onFront={() => patchItem(selected!, { z: topZ + 1 })}
+          onFront={() => patchItem(selected!, { order: topZ + 1 })}
           onDelete={() => {
             deleteItem(selected!);
             setSelected(null);
@@ -303,14 +304,20 @@ function SelectionBar({
   onFront,
   onDelete,
 }: {
-  item: Item;
+  item: Entity;
   cam: Camera;
   onColor: (c: string) => void;
   onFront: () => void;
   onDelete: () => void;
 }) {
-  const top = toScreen(cam, { x: item.x + item.w / 2, y: item.y });
-  const colors = item.type === "sticky" ? STICKY_COLORS : item.type === "text" || item.type === "stroke" ? INK_COLORS : SHAPE_COLORS;
+  const b = bounds(item);
+  const top = toScreen(cam, { x: b.x + b.w / 2, y: b.y });
+  const colors =
+    item.entityType === "PostIt"
+      ? STICKY_COLORS
+      : item.entityType === "Text" || item.entityType === "Stroke"
+        ? INK_COLORS
+        : SHAPE_COLORS;
   return (
     <div className="panel selection-bar" style={{ left: top.x, top: Math.max(8, top.y - 58) }}>
       {colors.map((c) => (
