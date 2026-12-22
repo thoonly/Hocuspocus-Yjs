@@ -56,7 +56,7 @@ a.page-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px
 }
 .pill.synced { background: #d9f5e3; color: #17663a; }
 .pill.connected, .pill.connecting { background: #fff1cc; color: #8a5a00; }
-.pill.disconnected, .pill.forbidden { background: #fde0e0; color: #9c1c1c; }
+.pill.disconnected, .pill.reconnecting, .pill.forbidden { background: #fde0e0; color: #9c1c1c; }
 
 /* layout */
 .grid {

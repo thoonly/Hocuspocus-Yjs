@@ -57,7 +57,7 @@ const wrappers = new WeakMap<AnyY, AnyLive>();
 /** Cached immutable snapshots, dropped whenever the type or a descendant changes. */
 const snapshots = new WeakMap<AnyY, unknown>();
 /** Per-document check run before every write (the room throws ReadOnlyError for viewers). */
-const writeGuards = new WeakMap<Y.Doc, () => void>();
+const writeGuards = new WeakMap<Y.Doc, { check: () => void; origin: unknown }>();
 
 // ------------------------------------------------------------------ internals
 
@@ -84,9 +84,10 @@ function invalidate(y: AnyY | null) {
 /** Run a write on an attached type: viewer check, one transaction, cache invalidation. */
 function write<R>(y: AnyY, fn: () => R): R {
   const doc = y.doc;
-  if (doc) writeGuards.get(doc)?.();
+  const guard = doc ? writeGuards.get(doc) : undefined;
+  guard?.check();
   try {
-    return doc ? doc.transact(fn) : fn();
+    return doc ? doc.transact(fn, guard?.origin) : fn();
   } finally {
     invalidate(y);
   }
@@ -107,12 +108,23 @@ function checkJson(v: unknown, path: string): void {
   const proto = typeof v === "object" ? Object.getPrototypeOf(v) : undefined;
   if (proto === Object.prototype || proto === null) {
     for (const [k, x] of Object.entries(v as object)) {
-      if (x === undefined) throw new TypeError(`${path}.${k}: undefined is not valid JSON`);
-      checkJson(x, `${path}.${k}`);
+      // Left out when stored, as JSON.stringify does.
+      if (x !== undefined) checkJson(x, `${path}.${k}`);
     }
     return;
   }
   throw new TypeError(`${path}: ${typeof v} values can't be stored (JSON or Live structures only)`);
+}
+
+/** A validated JSON value without its `undefined` object properties. */
+function withoutUndefined<T>(v: T): T {
+  if (Array.isArray(v)) return v.map(withoutUndefined) as T;
+  if (v === null || typeof v !== "object") return v;
+  return Object.fromEntries(
+    Object.entries(v)
+      .filter(([, x]) => x !== undefined)
+      .map(([k, x]) => [k, withoutUndefined(x)]),
+  ) as T;
 }
 
 /** Validate a whole value tree before changing anything, so a bad value can't leave half an insert behind. */
@@ -131,7 +143,7 @@ function checkValue(v: unknown, seen: Set<AnyLive>, path: string): void {
 
 /** Turn a validated value into what goes into Yjs. Attaches Live structures. */
 function convert(v: Lson): unknown {
-  return isLive(v) ? v._toY() : deepFreeze(structuredClone(v));
+  return isLive(v) ? v._toY() : deepFreeze(structuredClone(withoutUndefined(v)));
 }
 
 function prepare(v: unknown, path: string): unknown {
@@ -265,6 +277,10 @@ export class LiveObject<O extends LsonObject = LsonObject> {
     return [...this.#y.entries()].map(([k, v]) => [k, fromY(v)]);
   }
 
+  /** @internal */
+  _yType() {
+    return this.#y;
+  }
   /** @internal */
   _isAttached() {
     return this.#y !== null;
@@ -438,6 +454,10 @@ export class LiveList<T extends Lson = Lson> {
   }
 
   /** @internal */
+  _yType() {
+    return this.#y;
+  }
+  /** @internal */
   _isAttached() {
     return this.#y !== null;
   }
@@ -551,6 +571,10 @@ export class LiveMap<K extends string = string, V extends Lson = Lson> {
   }
 
   /** @internal */
+  _yType() {
+    return this.#y;
+  }
+  /** @internal */
   _isAttached() {
     return this.#y !== null;
   }
@@ -647,15 +671,68 @@ export function _storageRoot<S extends LsonObject>(y: Y.Map<unknown>): LiveObjec
 
 /** @internal Keep snapshots fresh for remote changes and raw-Yjs edits under the root. */
 export function _observeStorage(root: Y.Map<unknown>, onChange: () => void): void {
-  root.observeDeep((events) => {
-    for (const e of events) invalidate(e.target);
-    onChange();
+  // Before any observer runs: a subscriber on a nested type is called before an
+  // observer on the root, and must not read a stale snapshot.
+  root.doc?.on("beforeObserverCalls", (transaction: Y.Transaction) => {
+    for (const type of transaction.changed.keys()) invalidate(type as AnyY);
   });
+  root.observeDeep(() => onChange());
 }
 
-/** @internal */
-export function _setWriteGuard(doc: Y.Doc, guard: () => void): void {
-  writeGuards.set(doc, guard);
+/** @internal `origin` tags this client's transactions, which is what undo/redo tracks. */
+export function _setWriteGuard(doc: Y.Doc, check: () => void, origin: unknown): void {
+  writeGuards.set(doc, { check, origin });
+}
+
+/** What changed in one Live node during one transaction. */
+export type StorageUpdate =
+  | { type: "LiveObject"; node: LiveObject<any>; updates: Record<string, { type: "update" | "delete" }> }
+  | { type: "LiveMap"; node: LiveMap<string, any>; updates: Record<string, { type: "update" | "delete" }> }
+  | { type: "LiveList"; node: LiveList<any>; updates: { type: "insert" | "delete"; index: number }[] };
+
+/** @internal Call `cb` once per transaction that changes `node` (or, with `deep`, anything inside it). */
+export function _subscribeNode(
+  node: AnyLive,
+  cb: (updates: StorageUpdate[]) => void,
+  deep: boolean,
+): () => void {
+  const y = node._yType();
+  if (!y) throw new Error(`Can't subscribe to a ${node.kind} that is not in storage`);
+  const report = (events: Y.YEvent<any>[]) => {
+    const updates = events.flatMap((e) => toStorageUpdate(e) ?? []);
+    if (updates.length > 0) cb(updates);
+  };
+  if (deep) {
+    y.observeDeep(report);
+    return () => y.unobserveDeep(report);
+  }
+  const shallowReport = (e: Y.YEvent<any>) => report([e]);
+  y.observe(shallowReport);
+  return () => y.unobserve(shallowReport);
+}
+
+function toStorageUpdate(e: Y.YEvent<any>): StorageUpdate | null {
+  const node = fromY(e.target);
+  if (node instanceof LiveList) {
+    const updates: { type: "insert" | "delete"; index: number }[] = [];
+    let index = 0;
+    for (const op of e.changes.delta) {
+      if (op.retain !== undefined) index += op.retain;
+      else if (op.insert !== undefined) {
+        for (let i = 0; i < op.insert.length; i++) updates.push({ type: "insert", index: index++ });
+      } else for (let i = 0; i < (op.delete ?? 0); i++) updates.push({ type: "delete", index });
+    }
+    return updates.length ? { type: "LiveList", node, updates } : null;
+  }
+  if (!(node instanceof LiveObject) && !(node instanceof LiveMap)) return null;
+  const updates: Record<string, { type: "update" | "delete" }> = {};
+  for (const [key, change] of e.changes.keys) {
+    if (key !== MAP_MARKER) updates[key] = { type: change.action === "delete" ? "delete" : "update" };
+  }
+  if (Object.keys(updates).length === 0) return null;
+  return node instanceof LiveMap
+    ? { type: "LiveMap", node, updates }
+    : { type: "LiveObject", node, updates };
 }
 
 /**

@@ -79,6 +79,23 @@ async function handleAuth(req: IncomingMessage, res: ServerResponse) {
   sendJson(req, res, 200, { token });
 }
 
+/** `{ user: "u1", info: { name, color, avatar? } }`, taken at its word. See `allowAnyUser`. */
+function anyUser(body: Record<string, unknown>) {
+  const info = body.info as { name?: unknown; color?: unknown; avatar?: unknown } | null;
+  const { user: id } = body;
+  if (
+    typeof id !== "string" ||
+    !id ||
+    typeof info?.name !== "string" ||
+    typeof info.color !== "string" ||
+    !(info.avatar === undefined || typeof info.avatar === "string")
+  ) {
+    throw new HttpError(400, "Invalid user");
+  }
+  const { name, color, avatar } = info;
+  return { id, info: { name, color, ...(avatar ? { avatar } : {}) }, roles: [] as string[] };
+}
+
 function demoUser(userId: unknown) {
   if (typeof userId !== "string") throw new HttpError(400, "Missing user");
   const user = DEMO_USERS.get(userId);
@@ -93,7 +110,9 @@ function demoUser(userId: unknown) {
  * Each room's registry entry (see the admin API) decides what the user may do.
  */
 async function handleIdentify(req: IncomingMessage, res: ServerResponse) {
-  const user = demoUser((await readJson(req, MAX_AUTH_BODY_BYTES)).user);
+  const body = await readJson(req, MAX_AUTH_BODY_BYTES);
+  const user =
+    config.allowAnyUser && body.info !== undefined ? anyUser(body) : demoUser(body.user);
   sendJson(req, res, 200, { token: await issueToken(user, null, user.roles) });
 }
 

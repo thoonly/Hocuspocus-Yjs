@@ -78,6 +78,9 @@ export async function issueToken(
     .sign(key);
 }
 
+const isAvatarUrl = (v: unknown) =>
+  typeof v === "string" && v.length <= 2048 && /^https?:\/\//i.test(v);
+
 export async function verifyToken(token: string): Promise<Session> {
   let payload;
   try {
@@ -116,8 +119,11 @@ export async function verifyToken(token: string): Promise<Session> {
     }
   }
 
+  const { avatar } = info;
+  if (avatar !== undefined && !isAvatarUrl(avatar)) throw new AuthError("token-invalid");
+
   return {
-    user: { id: payload.sub, name: info.name, color: info.color },
+    user: { id: payload.sub, name: info.name, color: info.color, ...(avatar ? { avatar } : {}) },
     perms,
     roles: roles as string[],
   };

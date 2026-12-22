@@ -1,6 +1,6 @@
 import type { LsonObject } from "./live.ts";
 import type { Json, JsonObject } from "./protocol.ts";
-import { Room } from "./room.ts";
+import { type Refusal, Room } from "./room.ts";
 
 export interface ClientOptions {
   /** WebSocket URL of the Hocuspocus server, e.g. `ws://localhost:1234`. */
@@ -12,6 +12,10 @@ export interface ClientOptions {
   authEndpoint: (room: string) => Promise<{ token: string }>;
   /** Only needed on runtimes without a global `WebSocket` (Node < 22). */
   WebSocketPolyfill?: unknown;
+  /** Send each room's presence at most once per this many ms. 0 (default) sends at once. */
+  throttle?: number;
+  /** In a browser, ask before closing the tab while any room has unconfirmed writes. */
+  preventUnsavedChanges?: boolean;
 }
 
 export interface EnterRoomOptions<P, S extends LsonObject = LsonObject> {
@@ -21,6 +25,12 @@ export interface EnterRoomOptions<P, S extends LsonObject = LsonObject> {
 }
 
 export interface Client {
+  /** A room entered and not yet left, or `null`. */
+  getRoom(id: string): Room<any, any, any> | null;
+
+  /** Every room's refusals, including rooms entered later. `null` once a refused room is let in. */
+  subscribeRefusals(listener: (roomId: string, refusal: Refusal | null) => void): () => void;
+
   /**
    * Join a room. Entering the same room id again shares one connection;
    * call `leave()` once per `enterRoom()`.
@@ -38,7 +48,23 @@ export interface Client {
 export function createClient(options: ClientOptions): Client {
   const rooms = new Map<string, { room: Room<any, any, any>; refs: number }>();
 
+  const refusalListeners = new Set<(roomId: string, refusal: Refusal | null) => void>();
+
+  if (options.preventUnsavedChanges && typeof window !== "undefined") {
+    window.addEventListener("beforeunload", (event) => {
+      const unsaved = [...rooms.values()].some((r) => r.room.getStorageStatus() === "synchronizing");
+      if (unsaved) event.preventDefault();
+    });
+  }
+
   return {
+    getRoom: (id) => rooms.get(id)?.room ?? null,
+
+    subscribeRefusals(listener) {
+      refusalListeners.add(listener);
+      return () => void refusalListeners.delete(listener);
+    },
+
     enterRoom(id, { initialPresence, initialStorage }) {
       let entry = rooms.get(id);
       if (!entry) {
@@ -51,6 +77,8 @@ export function createClient(options: ClientOptions): Client {
             initialPresence,
             initialStorage,
             WebSocketPolyfill: options.WebSocketPolyfill,
+            throttle: options.throttle,
+            onRefusal: (refusal) => refusalListeners.forEach((l) => l(id, refusal)),
           }),
         };
         rooms.set(id, entry);

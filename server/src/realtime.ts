@@ -19,6 +19,8 @@ export interface Ctx {
   user: SessionUser;
   access: Access;
   roles: string[];
+  /** The connection's presence id, once it has published presence. */
+  clientId?: number;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -46,6 +48,7 @@ function claim(document: Document, clientId: number, userId: string): boolean {
 function sanitizeAwareness(
   state: Record<string, unknown>,
   ctx: Ctx,
+  maxBytes: number,
 ): Record<string, unknown> {
   const user: StampedUser = { ...ctx.user, canWrite: ctx.access === "write" };
   const clean: Record<string, unknown> = { user };
@@ -53,7 +56,7 @@ function sanitizeAwareness(
   // y-prosemirror / Tiptap editor selection (null when the editor is blurred)
   if (state.cursor === null || isObject(state.cursor)) clean.cursor = state.cursor;
 
-  if (JSON.stringify(clean).length > LIMITS.maxAwarenessBytes) return { user };
+  if (Buffer.byteLength(JSON.stringify(clean)) > maxBytes) return { user };
   return clean;
 }
 
@@ -96,6 +99,8 @@ export interface RealtimeOptions {
   rooms: RoomsDb;
   /** Connections one room accepts before refusing more with `room-full`. 0 = no limit. */
   maxConnectionsPerRoom: number;
+  /** Largest presence passed on to others, in bytes. */
+  maxPresenceBytes: number;
 }
 
 /**
@@ -105,7 +110,11 @@ export interface RealtimeOptions {
  *  - beforeHandleAwareness stamp verified identity onto presence, block spoofing
  *  - onStateless           authorize + relay broadcast events; run server-side commands
  */
-export function realtimeExtension({ rooms, maxConnectionsPerRoom }: RealtimeOptions): Extension<Ctx> {
+export function realtimeExtension({
+  rooms,
+  maxConnectionsPerRoom,
+  maxPresenceBytes,
+}: RealtimeOptions): Extension<Ctx> {
   const guards = new GuardRunner();
 
   return {
@@ -182,7 +191,8 @@ export function realtimeExtension({ rooms, maxConnectionsPerRoom }: RealtimeOpti
           states.delete(clientId);
           continue;
         }
-        states.set(clientId, sanitizeAwareness(state, context));
+        context.clientId = clientId;
+        states.set(clientId, sanitizeAwareness(state, context, maxPresenceBytes));
       }
       for (const clientId of [...removedClients]) {
         if (!claim(document, clientId, context.user.id)) {
@@ -211,6 +221,7 @@ export function realtimeExtension({ rooms, maxConnectionsPerRoom }: RealtimeOpti
       const out: EventFrameOut = {
         t: "event",
         from: ctx.user,
+        connectionId: ctx.clientId ?? -1,
         event: frame.event as EventFrameOut["event"],
       };
       // Like Liveblocks, the sender does not receive its own event.

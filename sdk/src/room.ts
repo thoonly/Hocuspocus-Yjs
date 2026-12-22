@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import {
   RULE_VIOLATION_PREFIX,
   STORAGE_ROOT,
+  type AuthFailureReason,
   type CommandFrameIn,
   type CommandFrameOut,
   type EventFrameIn,
@@ -17,13 +18,16 @@ import {
   type LiveObject,
   type LsonObject,
   type ToImmutable,
+  type StorageUpdate,
   _observeStorage,
   _setWriteGuard,
+  _subscribeNode,
   _storageRoot,
   cloneLson,
 } from "./live.ts";
 import { type RebindableStore, createYStore } from "./store.ts";
 import { decodeSession } from "./token.ts";
+import { share } from "./share.ts";
 
 export type RoomStatus =
   /** Opening the socket / authenticating. */
@@ -33,10 +37,13 @@ export type RoomStatus =
   /** Authenticated and storage is in sync. */
   | "synced"
   | "disconnected"
-  /** The server (or the auth endpoint) refused us. See `getAuthError()`. */
+  /** Was connected, lost the connection, and is trying again. */
+  | "reconnecting"
+  /** The server (or the auth endpoint) refused us. See `getRefusal()`. */
   | "forbidden";
 
-export interface User<P> {
+// Type aliases, not interfaces: these must be assignable to JSON, to be stored.
+export type User<P> = {
   /** Unique per tab/connection. The same person in two tabs has two. */
   connectionId: number;
   /** Verified by the server. */
@@ -44,15 +51,52 @@ export interface User<P> {
   info: UserInfo;
   presence: P;
   canWrite: boolean;
-}
-export interface Self<P> extends User<P> {
+};
+export type Self<P> = User<P> & {
   /** From your access token. A hint for the UI: the server enforces roles itself. */
   roles: string[];
-}
+};
 export type Other<P> = User<P>;
+
+/** `not-loaded`/`loading` before the first sync; `synchronizing` while writes are unconfirmed. */
+export type StorageStatus = "not-loaded" | "loading" | "synchronizing" | "synchronized";
+
+export type RefusalReason = AuthFailureReason | "auth-endpoint";
+
+export interface Refusal {
+  reason: RefusalReason;
+  message: string;
+  /** `room-full` can succeed later (call `reconnect()`); the others need something to change. */
+  retryable: boolean;
+}
+
+export interface OthersEvent<P> {
+  type: "enter" | "leave" | "update" | "reset";
+  others: readonly Other<P>[];
+}
+
+export interface HistoryState {
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+/** Undo/redo of this client's own storage writes. */
+export interface History {
+  undo(): void;
+  redo(): void;
+  canUndo(): boolean;
+  canRedo(): boolean;
+  clear(): void;
+  /** Until `resume()`, everything written is one undo step. */
+  pause(): void;
+  resume(): void;
+  subscribe(listener: (state: HistoryState) => void): () => void;
+}
 
 export interface RoomEvent<E> {
   user: SessionUser;
+  /** The sender's connection, as in `others`; -1 if unknown. */
+  connectionId: number;
   event: E;
 }
 
@@ -95,11 +139,19 @@ export interface RoomOptions<P, S extends LsonObject = LsonObject> {
    */
   initialStorage?: S | (() => S);
   WebSocketPolyfill?: unknown;
+  /** Send presence at most once per this many ms. 0 (default) sends every change at once. */
+  throttle?: number;
+  /** Told when the room is refused, and `null` once it is let in. */
+  onRefusal?: (refusal: Refusal | null) => void;
 }
 
 type Listener = () => void;
 
 const COMMAND_TIMEOUT_MS = 10_000;
+/** Origin of the initial-storage write, which must not be undoable. */
+const SEED_ORIGIN = Symbol("initial-storage");
+const AUTH_RETRY_MIN_MS = 1_000;
+const AUTH_RETRY_MAX_MS = 30_000;
 
 export class Room<
   P extends JsonObject = JsonObject,
@@ -122,6 +174,16 @@ export class Room<
   private startPresence: P;
   private session: TokenSession | null = null;
   private authError: string | null = null;
+  private refusal: Refusal | null = null;
+  private wasAuthenticated = false;
+  private authRetry: ReturnType<typeof setTimeout> | null = null;
+  private authAttempts = 0;
+  private undoManager!: Y.UndoManager;
+  private pendingPresence: Partial<P> | null = null;
+  private presenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastStatusKey = "";
+  private lastStorageStatus: StorageStatus = "loading";
+  private wroteWhileOffline = false;
   private tokenError: string | null = null;
   private hasSynced = false;
   private destroyed = false;
@@ -135,6 +197,10 @@ export class Room<
   private readonly presenceListeners = new Set<Listener>();
   private readonly resetListeners = new Set<Listener>();
   private readonly storageListeners = new Set<Listener>();
+  private readonly storageStatusListeners = new Set<(status: StorageStatus) => void>();
+  private readonly othersListeners = new Set<(event: OthersEvent<P>) => void>();
+  private readonly refusalListeners = new Set<(refusal: Refusal | null) => void>();
+  private readonly historyListeners = new Set<(state: HistoryState) => void>();
   private readonly rejectionListeners = new Set<(e: { reason: string }) => void>();
   private readonly eventListeners = new Set<(e: RoomEvent<E>) => void>();
   private readonly stores = new Map<string, RebindableStore<any>>();
@@ -158,10 +224,27 @@ export class Room<
     const root = this.doc.getMap<unknown>(STORAGE_ROOT);
     this.storageRoot = _storageRoot<S>(root);
     // Writes through Live structures (even outside `mutate`) are refused for viewers.
-    _setWriteGuard(this.doc, () => {
-      if (!this.canWrite) throw new ReadOnlyError();
-    });
+    _setWriteGuard(
+      this.doc,
+      () => {
+        if (!this.canWrite) throw new ReadOnlyError();
+      },
+      this,
+    );
     _observeStorage(root, () => this.emitStorage());
+
+    // captureTimeout 0: every transaction is its own step unless history is paused.
+    this.undoManager = new Y.UndoManager(root, {
+      trackedOrigins: new Set([this]),
+      captureTimeout: 0,
+    });
+    const emitHistory = () => this.emitHistory();
+    this.undoManager.on("stack-item-added", emitHistory);
+    this.undoManager.on("stack-item-popped", emitHistory);
+    this.undoManager.on("stack-cleared", emitHistory);
+    this.doc.on("update", (_update: Uint8Array, origin: unknown) => {
+      if (origin === this && !this.provider.isAuthenticated) this.wroteWhileOffline = true;
+    });
 
     const provider = new HocuspocusProvider({
       url: opts.url,
@@ -199,20 +282,32 @@ export class Room<
         this.hasSynced = true;
         this.initStorage();
         this.emitStorage();
+      } else if (state && this.wroteWhileOffline) {
+        // "synced" fires when the server's state arrives, before it has applied the writes we
+        // made offline. One more round trip, so "synchronized" means they are confirmed.
+        this.wroteWhileOffline = false;
+        provider.forceSync();
       }
+      this.emitStorageStatus();
       this.emitStatus();
     });
     provider.on("authenticated", () => {
       this.authError = null;
+      this.authAttempts = 0;
+      this.wasAuthenticated = true;
+      this.clearAuthRetry();
       this.rebuildPresence(); // canWrite is now known
       this.emitStatus();
+      this.setRefusal(null);
     });
     provider.on("authenticationFailed", ({ reason }: { reason: string }) => {
-      this.authError = this.tokenError ?? reason;
-      this.emitStatus();
+      this.handleRefusal(reason);
     });
+    provider.on("unsyncedChanges", () => this.emitStorageStatus());
     provider.on("stateless", ({ payload }: { payload: string }) => this.handleStateless(payload));
     provider.on("close", ({ event }: { event: { code: number; reason: string } }) => {
+      // Sent but not confirmed: after reconnecting these need the same care as offline writes.
+      if (this.hasSynced && provider.hasUnsyncedChanges) this.wroteWhileOffline = true;
       // Only the reason text reaches us (not the server's numeric code).
       if (!event.reason?.startsWith(RULE_VIOLATION_PREFIX)) return;
       const reason = event.reason.slice(RULE_VIOLATION_PREFIX.length) || "Rejected by the server's rules";
@@ -220,6 +315,57 @@ export class Room<
       setTimeout(() => this.reset(reason), 0);
     });
   }
+
+  private handleRefusal(serverReason: string) {
+    const reason: RefusalReason = this.tokenError
+      ? "auth-endpoint"
+      : (serverReason as AuthFailureReason);
+    const message = this.tokenError ?? serverReason;
+    // A failing auth endpoint or an expired token usually fixes itself, so the room retries
+    // on its own and is not "forbidden". A full room is the app's call: see `reconnect()`.
+    if (reason === "auth-endpoint" || reason === "token-expired") {
+      const delay = Math.min(AUTH_RETRY_MAX_MS, AUTH_RETRY_MIN_MS * 2 ** this.authAttempts++);
+      this.clearAuthRetry();
+      this.authRetry = setTimeout(() => this.reconnect(), delay);
+    }
+    if (reason !== "token-expired") {
+      this.authError = message;
+      this.setRefusal({ reason, message, retryable: reason === "room-full" || reason === "auth-endpoint" });
+    }
+    this.emitStatus();
+  }
+
+  private clearAuthRetry() {
+    if (this.authRetry) clearTimeout(this.authRetry);
+    this.authRetry = null;
+  }
+
+  private setRefusal(refusal: Refusal | null) {
+    if (this.destroyed || (!refusal && !this.refusal)) return;
+    this.refusal = refusal;
+    this.refusalListeners.forEach((l) => l(refusal));
+    this.opts.onRefusal?.(refusal);
+  }
+
+  getRefusal = (): Refusal | null => this.refusal;
+  subscribeRefusal = (listener: (refusal: Refusal | null) => void) =>
+    subscribe(this.refusalListeners, listener);
+
+  /** Ask to be let in again, after a refusal or without waiting for the next retry. */
+  reconnect = () => {
+    if (this.destroyed) return;
+    this.clearAuthRetry();
+    this.authError = null;
+    const socket = this.provider.configuration.websocketProvider;
+    if (socket.status === WebSocketStatus.Connected && !this.provider.isAuthenticated) {
+      void this.provider.authenticate();
+    } else {
+      // Also restarts the sync on a healthy socket.
+      socket.disconnect();
+      void socket.connect();
+    }
+    this.emitStatus();
+  };
 
   private get awareness() {
     return this.provider.awareness!;
@@ -230,11 +376,11 @@ export class Room<
   getStatus = (): RoomStatus => {
     if (this.authError) return "forbidden";
     const ws = this.provider.configuration.websocketProvider.status;
-    if (ws === WebSocketStatus.Disconnected) return "disconnected";
-    if (ws === WebSocketStatus.Connecting || !this.provider.isAuthenticated) {
-      return "connecting";
+    if (ws === WebSocketStatus.Connected && this.provider.isAuthenticated) {
+      return this.provider.isSynced ? "synced" : "connected";
     }
-    return this.provider.isSynced ? "synced" : "connected";
+    if (this.wasAuthenticated) return "reconnecting";
+    return ws === WebSocketStatus.Disconnected ? "disconnected" : "connecting";
   };
 
   /** Reason given by the server/auth endpoint when status is "forbidden". */
@@ -252,7 +398,41 @@ export class Room<
 
   private emitStatus() {
     if (this.destroyed) return;
+    const key = `${this.getStatus()} ${this.canWrite} ${this.hasSynced}`;
+    if (key === this.lastStatusKey) return;
+    this.lastStatusKey = key;
     this.statusListeners.forEach((l) => l());
+  }
+
+  getStorageStatus = (): StorageStatus => {
+    if (!this.hasSynced) return this.authError ? "not-loaded" : "loading";
+    return this.wroteWhileOffline || this.provider.hasUnsyncedChanges
+      ? "synchronizing"
+      : "synchronized";
+  };
+
+  subscribeStorageStatus = (listener: (status: StorageStatus) => void) =>
+    subscribe(this.storageStatusListeners, listener);
+
+  /** Resolves once every write made so far is confirmed by the server, or the room is closed. */
+  whenStorageSynchronized = (): Promise<void> =>
+    new Promise((resolve) => {
+      if (this.destroyed || this.getStorageStatus() === "synchronized") return resolve();
+      const off = this.subscribeStorageStatus((status) => {
+        if (status !== "synchronized") return;
+        off();
+        resolve();
+      });
+      this.closeWaiters.add(resolve);
+    });
+  private readonly closeWaiters = new Set<() => void>();
+
+  private emitStorageStatus() {
+    if (this.destroyed) return;
+    const status = this.getStorageStatus();
+    if (status === this.lastStorageStatus) return;
+    this.lastStorageStatus = status;
+    this.storageStatusListeners.forEach((l) => l(status));
   }
 
   // -------------------------------------------------------------- presence
@@ -260,45 +440,106 @@ export class Room<
   getSelf = (): Self<P> | null => this.selfSnapshot;
   getOthers = (): Other<P>[] => this.othersSnapshot;
   /** Own presence; available before the token round trip finishes (unlike `getSelf`). */
-  getMyPresence = (): P => (this.awareness.getLocalState()?.presence ?? this.startPresence) as P;
+  getMyPresence = (): P => {
+    const sent = (this.awareness.getLocalState()?.presence ?? this.startPresence) as P;
+    if (!this.pendingPresence) return sent;
+    return (this.mergedPresence ??= { ...sent, ...this.pendingPresence });
+  };
+  private mergedPresence: P | null = null;
   subscribePresence = (listener: Listener) => subscribe(this.presenceListeners, listener);
+  /** Changes to who else is here, or to their presence. Your own changes don't call this. */
+  subscribeOthers = (listener: (event: OthersEvent<P>) => void) =>
+    subscribe(this.othersListeners, listener);
 
   updatePresence = (patch: Partial<P>) => {
     if (this.destroyed) return;
+    this.pendingPresence = { ...this.pendingPresence, ...patch };
+    this.mergedPresence = null;
+    if (!this.opts.throttle) return this.flushPresence();
+    // Send at once when idle, then at most once per interval. A timer, not
+    // requestAnimationFrame, which pauses in background tabs.
+    if (this.presenceTimer) return;
+    this.flushPresence();
+    const tick = () => {
+      this.presenceTimer = null;
+      if (!this.pendingPresence) return;
+      this.flushPresence();
+      this.presenceTimer = setTimeout(tick, this.opts.throttle);
+    };
+    this.presenceTimer = setTimeout(tick, this.opts.throttle);
+  };
+
+  private flushPresence() {
+    const patch = this.pendingPresence;
+    if (!patch) return;
+    this.pendingPresence = null;
+    this.mergedPresence = null;
     const current = (this.awareness.getLocalState()?.presence ?? {}) as P;
     this.awareness.setLocalStateField("presence", { ...current, ...patch });
-  };
+  }
+
+  private readonly otherCache = new Map<number, { state: object; other: Other<P> }>();
 
   private rebuildPresence() {
     if (this.destroyed) return;
     const me = this.awareness.clientID;
 
     const others: Other<P>[] = [];
+    const seen = new Set<number>();
+    let entered = false;
+    let changed = false;
     this.awareness.getStates().forEach((state, clientId) => {
       const user = state.user as (SessionUser & { canWrite?: boolean }) | undefined;
       // States without a server-stamped user are not (yet) trustworthy: skip.
       if (clientId === me || typeof user?.id !== "string") return;
-      others.push({
+      seen.add(clientId);
+      const cached = this.otherCache.get(clientId);
+      if (cached?.state === state) return void others.push(cached.other);
+      // Awareness decodes a whole new object on every update. Keep the old references for
+      // whatever did not change, so consumers can compare by identity.
+      const next = share(cached?.other, {
         connectionId: clientId,
         id: user.id,
-        info: { name: user.name, color: user.color },
+        info: { name: user.name, color: user.color, ...(user.avatar ? { avatar: user.avatar } : {}) },
         presence: (state.presence ?? {}) as P,
         canWrite: user.canWrite === true,
       });
+      this.otherCache.set(clientId, { state, other: next });
+      others.push(next);
+      if (!cached) entered = true;
+      else if (next !== cached.other) changed = true;
     });
+    let left = false;
+    for (const clientId of this.otherCache.keys()) {
+      if (seen.has(clientId)) continue;
+      this.otherCache.delete(clientId);
+      left = true;
+    }
     others.sort((a, b) => a.connectionId - b.connectionId);
-    this.othersSnapshot = others;
+    if (entered || left || changed) this.othersSnapshot = others;
 
     this.selfSnapshot = this.session && {
       connectionId: me,
       id: this.session.id,
-      info: { name: this.session.name, color: this.session.color },
+      info: {
+        name: this.session.name,
+        color: this.session.color,
+        ...(this.session.avatar ? { avatar: this.session.avatar } : {}),
+      },
       presence: this.getMyPresence(),
       canWrite: this.canWrite,
       roles: this.session.roles,
     };
 
     this.presenceListeners.forEach((l) => l());
+    if (entered) this.emitOthers("enter");
+    if (left) this.emitOthers("leave");
+    if (changed && !entered && !left) this.emitOthers("update");
+  }
+
+  private emitOthers(type: OthersEvent<P>["type"]) {
+    const event = { type, others: this.othersSnapshot };
+    this.othersListeners.forEach((l) => l(event));
   }
 
   // --------------------------------------------------------------- storage
@@ -347,6 +588,47 @@ export class Room<
   // ------------------------------------------------------ Live storage
 
   /**
+   * Told which keys of which Live nodes changed, once per transaction, for your own writes
+   * and everyone else's. `isDeep` includes everything inside `node`.
+   */
+  subscribe = (
+    node: Parameters<typeof _subscribeNode>[0],
+    listener: (updates: StorageUpdate[]) => void,
+    options: { isDeep?: boolean } = {},
+  ): (() => void) => _subscribeNode(node, listener, options.isDeep === true);
+
+  /** Make several storage writes one transaction: one notification, one undo step. */
+  batch = <R>(fn: () => R): R => this.doc.transact(fn, this) as R;
+
+  readonly history: History = {
+    undo: () => {
+      if (!this.canWrite) throw new ReadOnlyError();
+      this.undoManager.undo();
+    },
+    redo: () => {
+      if (!this.canWrite) throw new ReadOnlyError();
+      this.undoManager.redo();
+    },
+    canUndo: () => this.undoManager.canUndo(),
+    canRedo: () => this.undoManager.canRedo(),
+    clear: () => this.undoManager.clear(),
+    pause: () => {
+      this.undoManager.stopCapturing();
+      this.undoManager.captureTimeout = Number.MAX_SAFE_INTEGER;
+    },
+    resume: () => {
+      this.undoManager.captureTimeout = 0;
+      this.undoManager.stopCapturing();
+    },
+    subscribe: (listener) => subscribe(this.historyListeners, listener),
+  };
+
+  private emitHistory() {
+    const state = { canUndo: this.undoManager.canUndo(), canRedo: this.undoManager.canRedo() };
+    this.historyListeners.forEach((l) => l(state));
+  }
+
+  /**
    * Immutable snapshot of the whole storage tree, or `null` until the first sync.
    * The same object is returned until something changes, and unchanged subtrees
    * keep their identity across changes (good for React memoisation).
@@ -388,7 +670,7 @@ export class Room<
     if (missing.length === 0) return;
     this.doc.transact(() => {
       for (const [k, v] of missing) root.set(k, v);
-    }, this);
+    }, SEED_ORIGIN);
   }
 
   private emitStorage() {
@@ -448,7 +730,11 @@ export class Room<
       return;
     }
     if (frame?.t === "event") {
-      const e: RoomEvent<E> = { user: frame.from, event: frame.event as E };
+      const e: RoomEvent<E> = {
+        user: frame.from,
+        connectionId: frame.connectionId,
+        event: frame.event as E,
+      };
       this.eventListeners.forEach((l) => l(e));
     } else if (frame?.t === "command-result") {
       const pending = this.pendingCommands.get(frame.id);
@@ -484,6 +770,10 @@ export class Room<
     this.doc.destroy();
     this.hasSynced = false;
     this.authError = null;
+    this.wroteWhileOffline = false;
+    this.otherCache.clear();
+    this.othersSnapshot = [];
+    this.emitOthers("reset");
     this.generation++;
 
     this.connect();
@@ -501,6 +791,11 @@ export class Room<
     if (this.destroyed) return;
     this.destroyed = true;
     this.failPendingCommands("The room was closed");
+    this.clearAuthRetry();
+    if (this.presenceTimer) clearTimeout(this.presenceTimer);
+    this.closeWaiters.forEach((resolve) => resolve());
+    this.closeWaiters.clear();
+    this.undoManager.destroy();
     this.provider.destroy();
     this.doc.destroy();
     this.statusListeners.clear();
@@ -509,6 +804,10 @@ export class Room<
     this.storageListeners.clear();
     this.rejectionListeners.clear();
     this.eventListeners.clear();
+    this.storageStatusListeners.clear();
+    this.othersListeners.clear();
+    this.refusalListeners.clear();
+    this.historyListeners.clear();
     this.stores.clear();
   }
 }

@@ -22,6 +22,7 @@ import type {
   RoomEvent,
   RoomStatus,
   Self,
+  StorageStatus,
 } from "./room.ts";
 
 export interface RoomProviderProps<P, S extends LsonObject = LsonObject> {
@@ -116,9 +117,83 @@ export function createRoomContext<
     return useSyncExternalStore(room.subscribeStatus, room.getStatus);
   }
 
-  function useSelf(): Self<P> | null {
+  function useSelf(): Self<P> | null;
+  function useSelf<T>(selector: (me: Self<P>) => T, isEqual?: (a: T, b: T) => boolean): T | null;
+  function useSelf<T>(selector?: (me: Self<P>) => T, isEqual?: (a: T, b: T) => boolean) {
+    return useSelected(useRoom(), selector, isEqual);
+  }
+
+  function useSelected<T>(
+    room: R,
+    selector?: (me: Self<P>) => T,
+    isEqual: (a: T, b: T) => boolean = Object.is,
+  ): Self<P> | T | null {
+    const cache = useRef<{ self: Self<P> | null; value: Self<P> | T | null } | null>(null);
+    const getSnapshot = () => {
+      const self = room.getSelf();
+      const last = cache.current;
+      const next = self === null ? null : selector ? selector(self) : self;
+      const value =
+        last && selector && last.value !== null && next !== null && isEqual(last.value as T, next as T)
+          ? last.value
+          : next;
+      cache.current = { self, value };
+      return value;
+    };
+    return useSyncExternalStore(room.subscribePresence, getSnapshot, getSnapshot);
+  }
+
+  /**
+   * `useSelf` that suspends until the room has let us in, so it never returns `null`.
+   * Needs a `<Suspense>` boundary above.
+   */
+  const connections = new WeakMap<R, Promise<void>>();
+  const admitted = (room: R) =>
+    room.getSelf() !== null && room.getStatus() !== "connecting" && room.getStatus() !== "forbidden";
+
+  function useSuspenseSelf(): Self<P>;
+  function useSuspenseSelf<T>(selector: (me: Self<P>) => T, isEqual?: (a: T, b: T) => boolean): T;
+  function useSuspenseSelf<T>(selector?: (me: Self<P>) => T, isEqual?: (a: T, b: T) => boolean) {
     const room = useRoom();
-    return useSyncExternalStore(room.subscribePresence, room.getSelf);
+    if (room.getSelf() === null) {
+      let pending = connections.get(room);
+      if (!pending) {
+        pending = new Promise<void>((resolve) => {
+          const off = room.subscribeStatus(() => {
+            if (!admitted(room)) return;
+            off();
+            connections.delete(room);
+            resolve();
+          });
+        });
+        connections.set(room, pending);
+      }
+      throw pending;
+    }
+    return useSelected(room, selector, isEqual) as Self<P> | T;
+  }
+
+  function useClient(): Client {
+    return client;
+  }
+
+  /** Whether this client's storage writes are confirmed. */
+  function useSyncStatus(options: { smooth?: boolean } = {}): SyncState {
+    const status: SyncState =
+      useStorageStatus() === "synchronizing" ? "synchronizing" : "synchronized";
+    const [settled, setSettled] = useState(status);
+    useEffect(() => {
+      // smooth: report "synchronized" only once nothing new has been written for a moment
+      const timer = setTimeout(() => setSettled(status), status === "synchronizing" ? 0 : SMOOTH_MS);
+      return () => clearTimeout(timer);
+    }, [status]);
+    if (!options.smooth) return status;
+    return status === "synchronizing" ? status : settled;
+  }
+
+  function useStorageStatus(): StorageStatus {
+    const room = useRoom();
+    return useSyncExternalStore(room.subscribeStorageStatus, room.getStorageStatus);
   }
 
   function useOthers(): readonly Other<P>[] {
@@ -248,6 +323,22 @@ export function createRoomContext<
     useRejectionListener,
     useBroadcastEvent,
     useEventListener,
+    useClient,
+    useSyncStatus,
+    useStorageStatus,
+    /** The same hooks, except `useSelf` suspends instead of returning `null`. */
+    suspense: {
+      RoomProvider,
+      useRoom,
+      useStatus,
+      useSelf: useSuspenseSelf,
+      useOthers,
+      useUpdateMyPresence,
+      useClient,
+      useSyncStatus,
+      useBroadcastEvent,
+      useEventListener,
+    },
   };
 }
 
@@ -269,5 +360,8 @@ export {
 } from "@hocuspocus/provider-react";
 export type { ConnectionStatus, SyncStatus } from "@hocuspocus/provider-react";
 
+type SyncState = "synchronizing" | "synchronized";
+/** How long writes must stay confirmed before a smooth sync status says so. */
+const SMOOTH_MS = 1000;
 const noopSubscribe = () => () => {};
 const zero = () => 0;

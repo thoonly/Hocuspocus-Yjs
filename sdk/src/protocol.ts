@@ -25,10 +25,12 @@ export type Permission = "room:read" | "room:write";
  */
 export type RoomPermissions = Record<string, Permission[]>;
 
-export interface UserInfo {
+export type UserInfo = {
   name: string;
   color: string;
-}
+  /** http(s) URL of a picture. */
+  avatar?: string;
+};
 
 export interface SessionUser extends UserInfo {
   id: string;
@@ -55,6 +57,8 @@ export interface EventFrameIn {
 export interface EventFrameOut {
   t: "event";
   from: SessionUser;
+  /** The sender's connection, as in `others`; -1 if it never published presence. */
+  connectionId: number;
   event: Json;
 }
 
@@ -92,6 +96,4 @@ export type AuthFailureReason = "token-invalid" | "token-expired" | "forbidden" 
 export const LIMITS = {
   /** Max size of a broadcast event payload, in bytes. */
   maxEventBytes: 16 * 1024,
-  /** Max size of one client's awareness state (presence + editor cursor), in bytes. */
-  maxAwarenessBytes: 8 * 1024,
 } as const;

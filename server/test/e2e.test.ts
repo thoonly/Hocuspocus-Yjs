@@ -113,6 +113,8 @@ before(async () => {
     port: 0,
     dbPath: path.join(tmpDir, "rooms.db"),
     quiet: true,
+    maxMessageBytes: 2 * 1024 * 1024,
+    maxPresenceBytes: 8 * 1024,
     stopOnSignals: false,
   });
   await server.listen();
@@ -667,7 +669,7 @@ describe("server-side rules: guard on direct document writes", () => {
 
     // Cut bob's socket, make an illegal edit offline, then let him reconnect.
     bob.provider.configuration.websocketProvider.disconnect();
-    await waitFor("bob offline", () => bob.getStatus() === "disconnected");
+    await waitFor("bob offline", () => bob.getStatus() === "reconnecting");
     rawTodos(bob).push([rawMap({ id: "offline", text: "smuggled", done: false, status: "approved" })]);
     await bob.provider.configuration.websocketProvider.connect();
 

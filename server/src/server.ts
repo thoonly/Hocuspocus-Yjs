@@ -39,6 +39,8 @@ export interface CollabServerOptions {
   stopOnSignals?: boolean;
   /** Largest WebSocket message in bytes (ws maxPayload). Default: config.maxMessageBytes. */
   maxMessageBytes?: number;
+  /** Largest presence passed on to others, in bytes. Default: config.maxPresenceBytes. */
+  maxPresenceBytes?: number;
   /** Connections per room before `room-full`; 0 = no limit. Default: config.maxConnectionsPerRoom. */
   maxConnectionsPerRoom?: number;
   /** Bearer secret for the room admin API; `null` turns it off. Default: config.adminSecret. */
@@ -80,6 +82,7 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
       realtimeExtension({
         rooms,
         maxConnectionsPerRoom: opts.maxConnectionsPerRoom ?? config.maxConnectionsPerRoom,
+        maxPresenceBytes: opts.maxPresenceBytes ?? config.maxPresenceBytes,
       }),
       ...(logDocuments ? [logDocumentsExtension()] : []),
     ],

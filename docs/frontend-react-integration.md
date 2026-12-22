@@ -123,7 +123,8 @@ Also make sure your app imports `@hocuspocus/provider-react` from the same insta
 | `connecting` | Opening the socket or waiting for the token | Show a quiet "connecting" state |
 | `connected` | Authenticated, still syncing | Keep showing loading for storage |
 | `synced` | Authenticated and storage is in sync | Normal |
-| `disconnected` | Socket dropped; the provider reconnects by itself and fetches a new token | Show "offline, reconnecting" |
+| `reconnecting` | Was connected, socket dropped; the provider reconnects by itself and fetches a new token | Show "offline, reconnecting" |
+| `disconnected` | Not connected and never was | Show "offline" |
 | `forbidden` | Auth endpoint threw, or the server refused the token | Show an access-denied state with `useRoom().getAuthError()` |
 
 Storage hooks return data once the room has synced **once**. 🟢 After that they keep returning data during later disconnects (`isStorageReady` stays true until a reset).
@@ -259,7 +260,7 @@ All hooks must be called under `<RoomProvider>`; otherwise they throw `"Room hoo
 | Hook | Returns | Notes |
 |---|---|---|
 | `useRoom()` | `Room<P, S, E>` | The underlying room. See [5.7](#57-room-escape-hatches) |
-| `useStatus()` | `"connecting" \| "connected" \| "synced" \| "disconnected" \| "forbidden"` | Re-renders on status change |
+| `useStatus()` | `"connecting" \| "connected" \| "synced" \| "disconnected" \| "reconnecting" \| "forbidden"` | Re-renders on status change |
 
 ### 5.2 Presence
 
@@ -612,7 +613,7 @@ Full detail in the [README](../README.md#what-this-does-not-cover); this is the 
 - [ ] App origin added to the collab server's `ALLOWED_ORIGINS` (if calling its HTTP API directly)
 - [ ] One `collab.ts` per data model exporting typed hooks
 - [ ] `<RoomProvider>` placed below app-level state (toasts, routing, stores)
-- [ ] Loading states for `null` storage and for `connecting` / `disconnected`
+- [ ] Loading states for `null` storage and for `connecting` / `reconnecting`
 - [ ] Access-denied UI for `forbidden`
 - [ ] Write controls disabled when `canWrite` is false
 - [ ] Rejection listener wired to a toast outside the room

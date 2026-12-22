@@ -15,7 +15,7 @@ export function decodeSession(token: string): TokenSession {
   const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
   const claims = JSON.parse(new TextDecoder().decode(bytes)) as {
     sub?: string;
-    info?: { name?: string; color?: string };
+    info?: { name?: string; color?: string; avatar?: string };
     roles?: unknown;
   };
 
@@ -25,5 +25,6 @@ export function decodeSession(token: string): TokenSession {
   const roles = Array.isArray(claims.roles)
     ? claims.roles.filter((r): r is string => typeof r === "string")
     : [];
-  return { id: claims.sub, name: claims.info.name, color: claims.info.color, roles };
+  const { name, color, avatar } = claims.info;
+  return { id: claims.sub, name, color, ...(avatar ? { avatar } : {}), roles };
 }

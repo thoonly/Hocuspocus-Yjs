@@ -51,9 +51,15 @@ export const config = {
   /**
    * Largest single WebSocket message (bytes) the server accepts. Passed to `ws` as maxPayload.
    * It applies before authentication, so it also caps what an anonymous socket can make us buffer.
-   * Larger messages close the socket with code 1009. Default 2 MiB.
+   * Larger messages close the socket with code 1009. Default 32 MiB, the size core-workspace's
+   * write budget was designed around: a large board or offline backlog is one message.
    */
-  maxMessageBytes: intFromEnv("MAX_MESSAGE_BYTES", 2 * 1024 * 1024, 1),
+  maxMessageBytes: intFromEnv("MAX_MESSAGE_BYTES", 32 * 1024 * 1024, 1),
+  /**
+   * Largest presence one connection may publish; above it only the verified identity is
+   * passed on. Default 4 MiB, room for a 10,000-object selection plus edit claims.
+   */
+  maxPresenceBytes: intFromEnv("MAX_PRESENCE_BYTES", 4 * 1024 * 1024, 1),
   /**
    * Connections one room accepts before refusing more with `room-full`. 0 = no limit.
    * Counted when a connection authenticates; two arriving at the same moment can both get in.
@@ -73,6 +79,11 @@ export const config = {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
+  /**
+   * DEV ONLY. Lets POST /api/identify name any user, without a password, for apps that have no
+   * sign-in of their own yet. Refused when NODE_ENV=production.
+   */
+  allowAnyUser: process.env.ALLOW_ANY_USER === "1" && process.env.NODE_ENV !== "production",
   tokenTtlSeconds: 60 * 60,
   issuer: "collab-poc",
 };
