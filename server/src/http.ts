@@ -1,10 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Extension, Hocuspocus } from "@hocuspocus/server";
-import { HttpError, handleRoomsRequest, hasAdminSecret, matchRoomsPath } from "./admin-api.ts";
+import { HttpError, handleRoomsRequest, handleUsersRequest, hasAdminSecret, matchRoomsPath } from "./admin-api.ts";
 import { type Access, AuthError, issueToken, resolveAccess, toPermission, verifyToken } from "./auth.ts";
 import { config } from "./config.ts";
+import { isDashboardPath, sendDashboard } from "./dashboard.ts";
 import { parseStorage, storageToPlainLson, writeStorage } from "./doc-json.ts";
 import { isDocsPath, sendDocs } from "./docs.ts";
+import { DEFAULT_WINDOW_SECONDS, MAX_WINDOW_SECONDS, type Metrics } from "./metrics.ts";
 import { type RoomsDb, registryAccess } from "./rooms-db.ts";
 import type { UsersDb } from "./users-db.ts";
 
@@ -14,6 +16,7 @@ const MAX_STORAGE_BODY_BYTES = 1024 * 1024;
 const STORAGE_PATH_RE = /^\/api\/rooms\/([^/]+)\/storage$/;
 /** Everything under /api/rooms that is not a room's storage belongs to the admin API. */
 const ROOMS_PREFIX_RE = /^\/api\/rooms(\/|$)/;
+const USERS_PREFIX_RE = /^\/api\/users(\/|$)/;
 
 function corsHeaders(origin: string | undefined): Record<string, string> {
   if (!origin || !config.allowedOrigins.includes(origin)) return {};
@@ -199,9 +202,19 @@ async function handleStorage(
   }
 }
 
+/** GET /metrics?seconds=  ->  room activity and server load over the last `seconds` (see metrics.ts) */
+function handleMetrics(url: URL, instance: Hocuspocus, metrics: Metrics) {
+  const seconds = Number(url.searchParams.get("seconds") ?? DEFAULT_WINDOW_SECONDS);
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_WINDOW_SECONDS) {
+    throw new HttpError(400, `seconds must be a whole number from 1 to ${MAX_WINDOW_SECONDS}`);
+  }
+  return { status: 200, body: metrics.report(instance, seconds) };
+}
+
 export interface HttpOptions {
   rooms: RoomsDb;
   users: UsersDb;
+  metrics: Metrics;
   /** Bearer secret for the admin API; `null` turns it off. */
   adminSecret: string | null;
   /** Serve Swagger UI at /docs and the description at /openapi.json. */
@@ -220,28 +233,40 @@ export function httpExtension(opts: HttpOptions): Extension {
 
       const route =
         (method === "GET" && pathname === "/health" && "health") ||
+        (method === "GET" && isDashboardPath(pathname) && "dashboard") ||
+        (method === "GET" && pathname === "/metrics" && "metrics") ||
         (opts.apiDocs && method === "GET" && isDocsPath(pathname) && "docs") ||
         (method === "POST" && pathname === "/api/auth" && "auth") ||
         (method === "POST" && pathname === "/api/identify" && "identify") ||
         ((method === "GET" || method === "POST") && storageRoom !== undefined && "storage") ||
         (isRooms && "rooms") ||
+        (method !== "OPTIONS" && USERS_PREFIX_RE.test(pathname) && "users") ||
         (method === "OPTIONS" && pathname.startsWith("/api/") && "preflight") ||
         null;
       if (!route) return; // not ours: Hocuspocus default response
 
       try {
         if (route === "health") sendJson(request, response, 200, { ok: true });
+        else if (route === "dashboard") sendDashboard(response, pathname);
         else if (route === "docs") sendDocs(response, pathname);
         else if (route === "preflight") {
           response.writeHead(204, corsHeaders(request.headers.origin));
           response.end();
         } else if (route === "storage") await handleStorage(request, response, instance, storageRoom!, opts);
-        else if (route === "rooms") {
-          if (!opts.adminSecret) throw new HttpError(503, "Admin API is off: set ADMIN_SECRET");
-          if (!hasAdminSecret(request, opts.adminSecret)) throw new HttpError(401, "Admin secret required");
-          const matched = matchRoomsPath(pathname);
-          if (!matched) throw new HttpError(404, "Not found");
-          const result = await handleRoomsRequest(request, url, matched.roomId, instance, opts.rooms);
+        else if (route === "rooms" || route === "users" || route === "metrics") {
+          // Metrics only read, so in development the dashboard opens without a secret.
+          if (route !== "metrics" || process.env.NODE_ENV === "production") {
+            if (!opts.adminSecret) throw new HttpError(503, "Admin API is off: set ADMIN_SECRET");
+            if (!hasAdminSecret(request, opts.adminSecret)) throw new HttpError(401, "Admin secret required");
+          }
+          let result;
+          if (route === "metrics") result = handleMetrics(url, instance, opts.metrics);
+          else if (route === "users") result = await handleUsersRequest(request, pathname, opts.users);
+          else {
+            const matched = matchRoomsPath(pathname);
+            if (!matched) throw new HttpError(404, "Not found");
+            result = await handleRoomsRequest(request, url, matched.roomId, instance, opts.rooms);
+          }
           sendJson(request, response, result.status, result.body);
         } else if (route === "identify") await handleIdentify(request, response, opts.users);
         else await handleAuth(request, response, opts.users);

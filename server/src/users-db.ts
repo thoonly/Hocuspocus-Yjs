@@ -47,6 +47,7 @@ export function openUsersDb(db: BetterSqlite3.Database, seed: readonly User[] = 
   `);
 
   const selectOne = db.prepare<[string], Row>("SELECT * FROM users WHERE id = ?");
+  const selectAll = db.prepare<[], Row>("SELECT * FROM users ORDER BY id");
   const selectAny = db.prepare("SELECT 1 FROM users LIMIT 1");
   const insert = db.prepare(
     `INSERT INTO users (id, name, color, avatar, perms, roles, created_at)
@@ -72,6 +73,10 @@ export function openUsersDb(db: BetterSqlite3.Database, seed: readonly User[] = 
 
   return {
     add,
+    /** Adds those whose id is free, in one transaction. How many were added. */
+    addAll: db.transaction((list: readonly User[]): number => list.filter(add).length),
+    /** Every user, in id order. */
+    list: (): User[] => selectAll.all().map(toUser),
     get(id: string): User | null {
       const row = selectOne.get(id);
       return row ? toUser(row) : null;

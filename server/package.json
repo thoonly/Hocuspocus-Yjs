@@ -6,8 +6,9 @@
     "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
     "start": "tsx --env-file-if-exists=.env src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test test/e2e.test.ts test/rooms.test.ts test/parity.test.ts test/docs.test.ts test/users.test.ts",
-    "inspect": "tsx --env-file-if-exists=.env --no-warnings=ExperimentalWarning scripts/inspect.ts"
+    "test": "tsx --test test/e2e.test.ts test/rooms.test.ts test/parity.test.ts test/docs.test.ts test/users.test.ts test/metrics.test.ts",
+    "inspect": "tsx --env-file-if-exists=.env --no-warnings=ExperimentalWarning scripts/inspect.ts",
+    "test-users": "tsx --env-file-if-exists=.env scripts/test-users.ts"
   },
   "dependencies": {
     "@hocuspocus/extension-logger": "^4.11.0",

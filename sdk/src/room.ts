@@ -141,6 +141,8 @@ export interface RoomOptions<P, S extends LsonObject = LsonObject> {
   WebSocketPolyfill?: unknown;
   /** Send presence at most once per this many ms. 0 (default) sends every change at once. */
   throttle?: number;
+  /** See `ClientOptions.flushDelay`. */
+  flushDelay?: number;
   /** Told when the room is refused, and `null` once it is let in. */
   onRefusal?: (refusal: Refusal | null) => void;
 }
@@ -250,6 +252,7 @@ export class Room<
       url: opts.url,
       name: opts.id,
       document: this.doc,
+      flushDelay: opts.flushDelay || false,
       // Called on every (re)connect, so tokens are always fresh.
       token: async () => {
         let token: string;

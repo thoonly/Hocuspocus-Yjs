@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Collab server</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/dashboard/dashboard.css">
+</head>
+<body>
+  <header>
+    <h1>Collab server</h1>
+    <p id="status" role="status"></p>
+    <a id="docs" href="/docs" hidden>API docs</a>
+    <button id="forget" type="button" hidden>Forget secret</button>
+  </header>
+
+  <form id="sign-in" hidden>
+    <label for="secret">Admin secret</label>
+    <p class="hint">The server's <code>ADMIN_SECRET</code>. It is kept in this tab only, until you close it.</p>
+    <div class="row">
+      <input id="secret" type="password" autocomplete="off" required>
+      <button type="submit">Show metrics</button>
+    </div>
+    <p id="sign-in-error" role="alert"></p>
+  </form>
+
+  <main id="report" hidden>
+    <p id="window" class="hint"></p>
+    <section id="charts" class="charts" aria-label="Activity"></section>
+    <section id="tiles" class="tiles" aria-label="Server"></section>
+    <section class="card">
+      <h2>Rooms</h2>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Room</th><th scope="col">Connections</th><th scope="col">Updates/s</th>
+              <th scope="col">Data/s</th><th scope="col">Average update</th><th scope="col">Largest update</th>
+              <th scope="col">Presence/s</th><th scope="col">Saves</th><th scope="col">Average save</th>
+              <th scope="col">Saved size</th>
+            </tr>
+          </thead>
+          <tbody id="rooms"></tbody>
+        </table>
+      </div>
+      <p id="no-rooms" class="hint">No room is open.</p>
+    </section>
+    <details class="card">
+      <summary>Chart values as a table</summary>
+      <div class="scroll">
+        <table>
+          <thead><tr id="history-head"><th scope="col">Time</th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+    </details>
+  </main>
+  <script type="module" src="/dashboard/dashboard.js"></script>
+</body>
+</html>

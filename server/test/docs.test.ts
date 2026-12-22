@@ -43,11 +43,14 @@ describe("API docs", () => {
       "GET /api/rooms",
       "GET /api/rooms/{roomId}",
       "GET /api/rooms/{roomId}/storage",
+      "GET /api/users",
       "GET /health",
+      "GET /metrics",
       "PATCH /api/rooms/{roomId}",
       "POST /api/auth",
       "POST /api/identify",
       "POST /api/rooms/{roomId}/storage",
+      "POST /api/users/demo",
       "PUT /api/rooms/{roomId}",
     ]);
   });

@@ -14,6 +14,11 @@ export interface ClientOptions {
   WebSocketPolyfill?: unknown;
   /** Send each room's presence at most once per this many ms. 0 (default) sends at once. */
   throttle?: number;
+  /**
+   * Buffer outgoing storage and presence changes this many ms and send them merged. Local
+   * changes still apply at once. 0 (default) sends every change as it happens.
+   */
+  flushDelay?: number;
   /** In a browser, ask before closing the tab while any room has unconfirmed writes. */
   preventUnsavedChanges?: boolean;
 }
@@ -78,6 +83,7 @@ export function createClient(options: ClientOptions): Client {
             initialStorage,
             WebSocketPolyfill: options.WebSocketPolyfill,
             throttle: options.throttle,
+            flushDelay: options.flushDelay,
             onRefusal: (refusal) => refusalListeners.forEach((l) => l(id, refusal)),
           }),
         };

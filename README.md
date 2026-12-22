@@ -308,6 +308,24 @@ set, the API answers 503. Never send this secret to a browser.
 | `PUT /api/rooms/:id` `{ metadata?, defaultAccesses? }` | Creates it if missing; an existing room comes back unchanged |
 | `PATCH /api/rooms/:id` `{ metadata?, defaultAccesses?, usersAccesses? }` | Merges; a `null` value removes that key or user. Drops everyone in the room so they reconnect under the new rules |
 | `DELETE /api/rooms/:id` | Drops everyone, waits for the document to unload, removes the room and its stored document. 204 |
+| `GET /api/users` | Every user: `{ data }` |
+| `POST /api/users/demo` `{ count? }` | Creates `user-01`, `user-02`, ... (default 20, at most 99), who write in `demo-*` rooms without a password. Existing ones are left alone. Refused in production |
+
+**Metrics.** `GET /metrics?seconds=10` (1–60) needs the admin secret only when `NODE_ENV=production`;
+otherwise anyone who can reach the server can read it, room ids included. It reports, for the last complete
+seconds: storage updates per second and their size, presence messages per second, database saves
+(count, duration, size), per room and for the whole server, plus CPU, memory and event loop delay.
+`total` counts since the start. It is JSON, not the Prometheus format, and has no CORS headers. It
+does not measure what the server sends out, or the delay people see. Code: `server/src/metrics.ts`.
+
+**Dashboard.** <http://localhost:1234/> draws `/metrics?seconds=30` live, every two seconds. In
+production it asks for the admin secret and keeps it in that browser tab (`sessionStorage`) until the
+tab closes or you press *Forget secret*; serve it over HTTPS there, as the secret is sent with every
+request. Code: `server/src/dashboard.ts` and `server/src/dashboard/`.
+
+```powershell
+Invoke-RestMethod "http://localhost:1234/metrics?seconds=30" | ConvertTo-Json -Depth 6
+```
 
 The admin secret also works on `GET`/`POST /api/rooms/:id/storage`, for migrations.
 
@@ -417,7 +435,7 @@ demo/     Vite + React demo (LiveObject project card, cursors, approval workflow
 
 Configuration (environment variables): `PORT` (1234), `DB_PATH`, `AUTH_SECRET`, `ALLOWED_ORIGINS`
 (browser origins allowed to call `/api/auth`; default is the Vite dev origin), `ADMIN_SECRET`
-(turns on the room admin API), `MAX_CONNECTIONS_PER_ROOM` (0 = no limit), `NEW_ROOM_ACCESSES`
+(turns on the room admin API, and `/metrics` in production), `MAX_CONNECTIONS_PER_ROOM` (0 = no limit), `NEW_ROOM_ACCESSES`
 (`room:write`; empty = unregistered rooms are closed to identity tokens), `LOG_EVENTS`
 (lifecycle log via the Hocuspocus Logger extension; on except in production, `0` turns it off) and
 `LOG_CHANGES` (`1` also logs every document update; noisy).

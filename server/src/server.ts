@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { Logger } from "@hocuspocus/extension-logger";
 import { SQLite, schema as documentsSchema } from "@hocuspocus/extension-sqlite";
-import { Server } from "@hocuspocus/server";
+import { Server, type onRequestPayload, type onStoreDocumentPayload } from "@hocuspocus/server";
 import Database from "better-sqlite3";
+import * as Y from "yjs";
 import { config } from "./config.ts";
 import { DEMO_USERS } from "./demo-users.ts";
 import { logDocumentsExtension } from "./doc-json.ts";
 import { httpExtension } from "./http.ts";
+import { Metrics, metricsExtension } from "./metrics.ts";
 import { type Ctx, realtimeExtension } from "./realtime.ts";
 import { type RoomAccesses, openRoomsDb } from "./rooms-db.ts";
 import { openUsersDb } from "./users-db.ts";
@@ -15,17 +17,39 @@ import { openUsersDb } from "./users-db.ts";
 /**
  * The stock extension opens its own handle in `onConfigure` and never closes it. This one uses
  * the handle the room registry shares (so `:memory:` is one database, and deleting a room can
- * drop its document), and closes it on shutdown, after rooms are stored.
+ * drop its document), and closes it on shutdown, after rooms are stored. It also reports each save.
  */
 class SharedSQLite extends SQLite {
-  constructor(private readonly handle: Database.Database) {
+  constructor(
+    private readonly handle: Database.Database,
+    private readonly metrics: Metrics,
+  ) {
     super({ database: handle.name });
   }
   async onConfigure() {
     this.db = this.handle;
   }
+  /** As the stock one, timed: encoding the document and writing it both block the server. */
+  async onStoreDocument(data: onStoreDocumentPayload) {
+    const start = performance.now();
+    try {
+      const state = Buffer.from(Y.encodeStateAsUpdate(data.document));
+      await this.configuration.store({ ...data, state });
+      this.metrics.saved(data.documentName, performance.now() - start, state.byteLength);
+    } catch (err) {
+      this.metrics.saveFailed(data.documentName);
+      throw err;
+    }
+  }
   async onDestroy() {
     this.handle.close();
+  }
+}
+
+/** Leaves out the dashboard's polling, which would print a line every two seconds. */
+class EventLogger extends Logger {
+  async onRequest(data: onRequestPayload) {
+    if (!data.request.url?.startsWith("/metrics")) await super.onRequest(data);
   }
 }
 
@@ -66,6 +90,7 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
   db.exec(documentsSchema);
   const rooms = openRoomsDb(db, opts.newRoomAccesses ?? config.newRoomAccesses);
   const users = openUsersDb(db, (opts.seedDemoUsers ?? config.seedDemoUsers) ? DEMO_USERS : []);
+  const metrics = new Metrics();
 
   return new Server<Ctx>({
     name: "collab-poc",
@@ -80,11 +105,13 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
     websocketOptions: { maxPayload: opts.maxMessageBytes ?? config.maxMessageBytes },
     extensions: [
       // First, so its onRequest line prints before httpExtension ends the hook chain.
-      ...(logEvents ? [new Logger({ onChange: config.logChanges })] : []),
-      new SharedSQLite(db),
+      ...(logEvents ? [new EventLogger({ onChange: config.logChanges })] : []),
+      metricsExtension(metrics),
+      new SharedSQLite(db, metrics),
       httpExtension({
         rooms,
         users,
+        metrics,
         adminSecret: opts.adminSecret === undefined ? config.adminSecret : opts.adminSecret,
         apiDocs: opts.apiDocs ?? config.apiDocs,
       }),

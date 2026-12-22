@@ -42,6 +42,47 @@ const storageExample = {
   },
 };
 
+const activityProperties = {
+  storage: {
+    type: "object",
+    description: "Changes to room documents.",
+    properties: {
+      updatesPerSecond: { type: "number" },
+      bytesPerSecond: { type: "number" },
+      averageBytes: { type: "number" },
+      maxBytes: { type: "integer" },
+    },
+  },
+  presence: {
+    type: "object",
+    description: "Presence messages received from clients.",
+    properties: { messagesPerSecond: { type: "number" } },
+  },
+  saves: {
+    type: "object",
+    description: "Database saves: encoding the whole document and writing it.",
+    properties: {
+      count: { type: "integer" },
+      failed: { type: "integer" },
+      averageMs: { type: "number" },
+      maxMs: { type: "number" },
+      averageBytes: { type: "number" },
+    },
+  },
+  total: {
+    type: "object",
+    description:
+      "Counted since the server started. A room's own count restarts if it is closed and quiet for a minute.",
+    properties: {
+      updates: { type: "integer" },
+      updateBytes: { type: "integer" },
+      presenceMessages: { type: "integer" },
+      saves: { type: "integer" },
+      failedSaves: { type: "integer" },
+    },
+  },
+};
+
 export const openApiDocument = {
   openapi: "3.1.0",
   info: {
@@ -61,9 +102,11 @@ export const openApiDocument = {
   servers: [{ url: "/" }],
   tags: [
     { name: "Health" },
+    { name: "Metrics", description: "Room activity and server load." },
     { name: "Authentication", description: "Sign-in against the users table. There is no password check." },
     { name: "Storage", description: "A room's Live storage in Liveblocks' typed JSON." },
     { name: "Rooms (admin)", description: "The room registry. Needs the admin secret." },
+    { name: "Users (admin)", description: "The users table. Needs the admin secret." },
   ],
   paths: {
     "/health": {
@@ -77,6 +120,30 @@ export const openApiDocument = {
             properties: { ok: { type: "boolean", const: true } },
             required: ["ok"],
           }),
+        },
+      },
+    },
+    "/metrics": {
+      get: {
+        tags: ["Metrics"],
+        summary: "Room activity and server load",
+        description:
+          "Rates and saves cover the last complete seconds; `total` counts since the start. " +
+          "The admin secret is needed only when `NODE_ENV=production`.",
+        operationId: "getMetrics",
+        security: [{}, ...adminOnly],
+        parameters: [
+          {
+            name: "seconds",
+            in: "query",
+            description: "How far back to look.",
+            schema: { type: "integer", minimum: 1, maximum: 60, default: 10 },
+          },
+        ],
+        responses: {
+          "200": ok("The metrics.", ref("Metrics")),
+          "400": error("Invalid `seconds`."),
+          ...adminErrors,
         },
       },
     },
@@ -251,6 +318,55 @@ export const openApiDocument = {
         },
       },
     },
+    "/api/users": {
+      get: {
+        tags: ["Users (admin)"],
+        summary: "List users",
+        description: "Every user, in id order.",
+        operationId: "listUsers",
+        security: adminOnly,
+        responses: {
+          "200": ok("The users.", {
+            type: "object",
+            properties: { data: { type: "array", items: ref("User") } },
+            required: ["data"],
+          }),
+          ...adminErrors,
+        },
+      },
+    },
+    "/api/users/demo": {
+      post: {
+        tags: ["Users (admin)"],
+        summary: "Create demo users",
+        description:
+          "Creates `user-01`, `user-02`, ... who may write in `demo-*` rooms and need no password. " +
+          "Existing ones are left alone. Refused when `NODE_ENV=production`.",
+        operationId: "createDemoUsers",
+        security: adminOnly,
+        requestBody: {
+          required: false,
+          content: json(
+            {
+              type: "object",
+              properties: { count: { type: "integer", minimum: 1, maximum: 99, default: 20 } },
+            },
+            { count: 20 },
+          ),
+        },
+        responses: {
+          "200": ok("How many were created, and how many were already there.", {
+            type: "object",
+            properties: { added: { type: "integer" }, existing: { type: "integer" } },
+            required: ["added", "existing"],
+          }),
+          "400": error("Invalid count or body."),
+          "403": error("The server runs in production."),
+          "413": tooLarge("256 KiB"),
+          ...adminErrors,
+        },
+      },
+    },
   },
   components: {
     securitySchemes: {
@@ -263,6 +379,45 @@ export const openApiDocument = {
       adminSecret: { type: "http", scheme: "bearer", description: "The server's `ADMIN_SECRET`." },
     },
     schemas: {
+      Metrics: {
+        type: "object",
+        properties: {
+          windowSeconds: { type: "integer", description: "Less than asked for just after a start." },
+          server: {
+            type: "object",
+            properties: {
+              uptimeSeconds: { type: "integer" },
+              openRooms: { type: "integer" },
+              connections: { type: "integer" },
+              cpuPercent: { type: "number", description: "Of one core." },
+              memory: {
+                type: "object",
+                properties: { rssBytes: { type: "integer" }, heapUsedBytes: { type: "integer" } },
+              },
+              eventLoop: {
+                type: "object",
+                properties: {
+                  busyPercent: { type: "number" },
+                  maxDelayMs: { type: "number", description: "Longest time the server was held up." },
+                },
+              },
+              ...activityProperties,
+            },
+          },
+          rooms: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                connections: { type: "integer" },
+                ...activityProperties,
+              },
+            },
+          },
+        },
+        required: ["windowSeconds", "server", "rooms"],
+      },
       Error: {
         type: "object",
         properties: { error: { type: "string" } },
@@ -337,6 +492,28 @@ export const openApiDocument = {
           usersAccesses: { type: "object", additionalProperties: ref("Accesses") },
         },
         required: ["id", "createdAt", "lastConnectionAt", "metadata", "defaultAccesses", "usersAccesses"],
+      },
+      User: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          info: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              color: { type: "string" },
+              avatar: { type: "string" },
+            },
+            required: ["name", "color"],
+          },
+          perms: {
+            type: "object",
+            description: "Room id patterns to permission strings, e.g. `demo-*`.",
+            additionalProperties: { type: "array", items: { type: "string" } },
+          },
+          roles: { type: "array", items: { type: "string" } },
+        },
+        required: ["id", "info", "perms", "roles"],
       },
       RoomPage: {
         type: "object",

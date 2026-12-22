@@ -82,3 +82,65 @@ describe("users table", () => {
     });
   });
 });
+
+describe("users admin API", () => {
+  const adminSecret = "test-admin-secret-0123456789";
+  let server: ReturnType<typeof createCollabServer>;
+  let url: string;
+  const call = (path: string, method = "GET", body?: unknown, secret = adminSecret) =>
+    fetch(`${url}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${secret}` },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+
+  before(async () => {
+    server = createCollabServer({
+      port: 0,
+      dbPath: ":memory:",
+      quiet: true,
+      stopOnSignals: false,
+      seedDemoUsers: true,
+      adminSecret,
+    });
+    await server.listen();
+    url = `http://127.0.0.1:${server.address.port}`;
+  });
+  after(async () => {
+    await server.destroy();
+  });
+
+  it("needs the admin secret", async () => {
+    assert.equal((await call("/api/users", "GET", undefined, "wrong")).status, 401);
+    assert.equal((await call("/api/users/demo", "POST", {}, "wrong")).status, 401);
+    assert.equal((await signIn(url, "user-01")).status, 401);
+  });
+
+  it("creates demo users who can sign in, leaving existing ones alone", async () => {
+    assert.deepEqual(await (await call("/api/users/demo", "POST", { count: 2 })).json(), { added: 2, existing: 0 });
+    assert.deepEqual(await (await call("/api/users/demo", "POST")).json(), { added: 18, existing: 2 });
+    assert.equal((await signIn(url, "user-20")).status, 200);
+    const { data } = (await (await call("/api/users")).json()) as { data: { id: string }[] };
+    assert.equal(data.length, 24);
+    assert.equal(data[0]!.id, "alice");
+  });
+
+  it("refuses a bad count, method or path", async () => {
+    for (const count of [0, 100, 1.5, "5"]) {
+      assert.equal((await call("/api/users/demo", "POST", { count })).status, 400, String(count));
+    }
+    assert.equal((await call("/api/users", "DELETE")).status, 405);
+    assert.equal((await call("/api/users/nope")).status, 404);
+  });
+
+  it("creates none in production", async () => {
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      assert.equal((await call("/api/users/demo", "POST", {})).status, 403);
+    } finally {
+      if (before === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = before;
+    }
+  });
+});

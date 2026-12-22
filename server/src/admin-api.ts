@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Hocuspocus } from "@hocuspocus/server";
+import { MAX_TEST_USERS, testUsers } from "./demo-users.ts";
 import { MAX_ROOM_NAME_LENGTH, type RoomRecord, type RoomUpdate, type RoomsDb } from "./rooms-db.ts";
+import type { UsersDb } from "./users-db.ts";
 
 /**
  * The room admin API: the server-side equivalents of Liveblocks' `getRooms`, `getOrCreateRoom`,
@@ -170,7 +172,36 @@ const ROOM_RESET_CODE = 4205;
 
 const notFound = (roomId: string) => new HttpError(404, `No room "${roomId}"`);
 
-/** Answers one admin request. The caller has checked the admin secret. */
+/**
+ * The users side of the admin API. The caller has checked the admin secret.
+ *
+ * - `GET  /api/users` -> `{ data }`, every user in id order
+ * - `POST /api/users/demo` `{ count? }` -> `{ added, existing }`: creates `user-01`, `user-02`, ...
+ *   (default 20). Existing ones are left alone. Not in production: these users have no password.
+ */
+export async function handleUsersRequest(
+  req: IncomingMessage,
+  pathname: string,
+  users: UsersDb,
+): Promise<ApiResult> {
+  if (pathname === "/api/users") {
+    if (req.method !== "GET") throw new HttpError(405, "Method not allowed");
+    return { status: 200, body: { data: users.list() } };
+  }
+  if (pathname !== "/api/users/demo") throw new HttpError(404, "Not found");
+  if (req.method !== "POST") throw new HttpError(405, "Method not allowed");
+  if (process.env.NODE_ENV === "production") throw new HttpError(403, "No demo users in production");
+  const body = (await readBody(req, MAX_BODY_BYTES)) ?? {};
+  if (!isRecord(body)) throw new HttpError(400, "Body must be an object");
+  const { count = 20 } = body;
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > MAX_TEST_USERS) {
+    throw new HttpError(400, `count must be a whole number from 1 to ${MAX_TEST_USERS}`);
+  }
+  const added = users.addAll(testUsers(count));
+  return { status: 200, body: { added, existing: count - added } };
+}
+
+/** Answers one rooms request. The caller has checked the admin secret. */
 export async function handleRoomsRequest(
   req: IncomingMessage,
   url: URL,
