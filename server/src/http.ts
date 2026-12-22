@@ -3,10 +3,10 @@ import type { Extension, Hocuspocus } from "@hocuspocus/server";
 import { HttpError, handleRoomsRequest, hasAdminSecret, matchRoomsPath } from "./admin-api.ts";
 import { type Access, AuthError, issueToken, resolveAccess, toPermission, verifyToken } from "./auth.ts";
 import { config } from "./config.ts";
-import { DEMO_USERS } from "./demo-users.ts";
 import { parseStorage, storageToPlainLson, writeStorage } from "./doc-json.ts";
 import { isDocsPath, sendDocs } from "./docs.ts";
 import { type RoomsDb, registryAccess } from "./rooms-db.ts";
+import type { UsersDb } from "./users-db.ts";
 
 const ROOM_ID_RE = /^[\w:.-]{1,128}$/;
 const MAX_AUTH_BODY_BYTES = 8 * 1024;
@@ -65,13 +65,13 @@ async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<
  * Equivalent of the `/api/liveblocks-auth` endpoint you host yourself, with
  * `prepareSession`: an access token scoped to the single requested room.
  */
-async function handleAuth(req: IncomingMessage, res: ServerResponse) {
+async function handleAuth(req: IncomingMessage, res: ServerResponse, users: UsersDb) {
   const body = await readJson(req, MAX_AUTH_BODY_BYTES);
   const room = body.room;
   if (typeof room !== "string" || !ROOM_ID_RE.test(room)) {
     throw new HttpError(400, "Invalid room id");
   }
-  const user = demoUser(body.user);
+  const user = knownUser(users, body.user);
 
   const access = resolveAccess(user.perms, room);
   if (!access) throw new HttpError(403, "No access to this room");
@@ -97,9 +97,9 @@ function anyUser(body: Record<string, unknown>) {
   return { id, info: { name, color, ...(avatar ? { avatar } : {}) }, roles: [] as string[] };
 }
 
-function demoUser(userId: unknown) {
+function knownUser(users: UsersDb, userId: unknown) {
   if (typeof userId !== "string") throw new HttpError(400, "Missing user");
-  const user = DEMO_USERS.get(userId);
+  const user = users.get(userId);
   if (!user) throw new HttpError(401, "Unknown user");
   return user;
 }
@@ -110,10 +110,10 @@ function demoUser(userId: unknown) {
  * The same, with `identifyUser`: an identity token with no permissions in it.
  * Each room's registry entry (see the admin API) decides what the user may do.
  */
-async function handleIdentify(req: IncomingMessage, res: ServerResponse) {
+async function handleIdentify(req: IncomingMessage, res: ServerResponse, users: UsersDb) {
   const body = await readJson(req, MAX_AUTH_BODY_BYTES);
   const user =
-    config.allowAnyUser && body.info !== undefined ? anyUser(body) : demoUser(body.user);
+    config.allowAnyUser && body.info !== undefined ? anyUser(body) : knownUser(users, body.user);
   sendJson(req, res, 200, { token: await issueToken(user, null, user.roles) });
 }
 
@@ -201,6 +201,7 @@ async function handleStorage(
 
 export interface HttpOptions {
   rooms: RoomsDb;
+  users: UsersDb;
   /** Bearer secret for the admin API; `null` turns it off. */
   adminSecret: string | null;
   /** Serve Swagger UI at /docs and the description at /openapi.json. */
@@ -242,8 +243,8 @@ export function httpExtension(opts: HttpOptions): Extension {
           if (!matched) throw new HttpError(404, "Not found");
           const result = await handleRoomsRequest(request, url, matched.roomId, instance, opts.rooms);
           sendJson(request, response, result.status, result.body);
-        } else if (route === "identify") await handleIdentify(request, response);
-        else await handleAuth(request, response);
+        } else if (route === "identify") await handleIdentify(request, response, opts.users);
+        else await handleAuth(request, response, opts.users);
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
         if (status === 500) console.error("[collab] /api error", err);

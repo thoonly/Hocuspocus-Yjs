@@ -61,7 +61,7 @@ export const openApiDocument = {
   servers: [{ url: "/" }],
   tags: [
     { name: "Health" },
-    { name: "Authentication", description: "Demo sign-in: there is no password check." },
+    { name: "Authentication", description: "Sign-in against the users table. There is no password check." },
     { name: "Storage", description: "A room's Live storage in Liveblocks' typed JSON." },
     { name: "Rooms (admin)", description: "The room registry. Needs the admin secret." },
   ],
@@ -86,7 +86,7 @@ export const openApiDocument = {
         summary: "Get an access token for one room",
         description:
           "The token carries the user's permissions for the requested room, so the room registry is not consulted. " +
-          "Demo users: `alice`, `bob` (write `demo-*`), `carol` (read `demo-*`), `mallory` (write `private-*`).",
+          "Seeded demo users: `alice`, `bob` (write `demo-*`), `carol` (read `demo-*`), `mallory` (write `private-*`).",
         operationId: "createAccessToken",
         requestBody: {
           required: true,
@@ -277,7 +277,7 @@ export const openApiDocument = {
         type: "object",
         properties: {
           room: { type: "string", pattern: "^[\\w:.-]{1,128}$" },
-          user: { type: "string", description: "A demo user id." },
+          user: { type: "string", description: "A user id from the users table." },
         },
         required: ["room", "user"],
       },

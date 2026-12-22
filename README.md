@@ -77,6 +77,14 @@ To see the rules at work: as `bob`, add an item and press **Submit**; as `alice`
 Then as `bob`, press **Try to cheat**. It edits the Yjs document directly to approve an item. The
 server rejects it, nobody else sees it, and Bob's copy resets to the server's state.
 
+## Users
+
+Users who can sign in are rows in the `users` table of the same SQLite file as the rooms
+(`server/src/users-db.ts`): id, name, color, avatar, room permissions (`perms`, JSON) and `roles`
+(JSON). When the table is empty the server fills it with the demo users, unless
+`NODE_ENV=production` or `SEED_DEMO_USERS=0`. There are no passwords, and no API for managing
+users yet: add or change them with SQL.
+
 ## API docs (Swagger)
 
 With the server running, open <http://localhost:1234/docs> for Swagger UI over every HTTP route.
@@ -377,7 +385,7 @@ Be clear-eyed about these before calling it an "alternative":
   rooms get bigger; there is no compaction or retention policy here.
 - **Observability and admin UI** (dashboard, room inspector, usage metrics, devtools).
 - **Demo auth is fake.** `/api/auth` trusts a `user` field in the request body. It exists only so you
-  can try different users. Replace `server/src/demo-users.ts` and `handleAuth` with a real session check.
+  can try different users. Replace `handleAuth` with a real session check.
   The server also falls back to a built-in dev signing secret unless `AUTH_SECRET` is set
   (it refuses to start with it when `NODE_ENV=production`).
 

@@ -5,10 +5,12 @@ import { SQLite, schema as documentsSchema } from "@hocuspocus/extension-sqlite"
 import { Server } from "@hocuspocus/server";
 import Database from "better-sqlite3";
 import { config } from "./config.ts";
+import { DEMO_USERS } from "./demo-users.ts";
 import { logDocumentsExtension } from "./doc-json.ts";
 import { httpExtension } from "./http.ts";
 import { type Ctx, realtimeExtension } from "./realtime.ts";
 import { type RoomAccesses, openRoomsDb } from "./rooms-db.ts";
+import { openUsersDb } from "./users-db.ts";
 
 /**
  * The stock extension opens its own handle in `onConfigure` and never closes it. This one uses
@@ -49,6 +51,8 @@ export interface CollabServerOptions {
   newRoomAccesses?: RoomAccesses;
   /** Swagger UI at /docs. Default: config.apiDocs. */
   apiDocs?: boolean;
+  /** Fill an empty users table with the demo users. Default: config.seedDemoUsers. */
+  seedDemoUsers?: boolean;
 }
 
 export function createCollabServer(opts: CollabServerOptions = {}) {
@@ -61,6 +65,7 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
   const db = new Database(dbPath);
   db.exec(documentsSchema);
   const rooms = openRoomsDb(db, opts.newRoomAccesses ?? config.newRoomAccesses);
+  const users = openUsersDb(db, (opts.seedDemoUsers ?? config.seedDemoUsers) ? DEMO_USERS : []);
 
   return new Server<Ctx>({
     name: "collab-poc",
@@ -79,6 +84,7 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
       new SharedSQLite(db),
       httpExtension({
         rooms,
+        users,
         adminSecret: opts.adminSecret === undefined ? config.adminSecret : opts.adminSecret,
         apiDocs: opts.apiDocs ?? config.apiDocs,
       }),

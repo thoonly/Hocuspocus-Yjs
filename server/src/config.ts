@@ -48,6 +48,12 @@ export const config = {
     (process.env.LOG_EVENTS ?? (process.env.NODE_ENV === "production" ? "0" : "1")) !== "0",
   /** Swagger UI at /docs. On unless API_DOCS=0 or in production. */
   apiDocs: (process.env.API_DOCS ?? (process.env.NODE_ENV === "production" ? "0" : "1")) !== "0",
+  /**
+   * Fill an empty users table with the demo users, who need no password. On unless
+   * SEED_DEMO_USERS=0 or in production.
+   */
+  seedDemoUsers:
+    (process.env.SEED_DEMO_USERS ?? (process.env.NODE_ENV === "production" ? "0" : "1")) !== "0",
   /** Also log every document update. Off unless LOG_CHANGES=1: it fires on every keystroke/drag. */
   logChanges: process.env.LOG_CHANGES === "1",
   /**

@@ -208,7 +208,7 @@ The token endpoint lives on **your** backend, not in the frontend. It checks the
 | `roles` | `string[]` | Up to 8, each `^[a-z][a-z0-9-]{0,31}$`, e.g. `"approver"`. Used by server rules |
 | `exp` | number | Demo uses 1 hour. Access changes apply at the next reconnect |
 
-🔴 **The demo endpoint is fake.** `POST /api/auth` on the collab server trusts a `user` field in the body ([`server/src/demo-users.ts`](../server/src/demo-users.ts)). It's there for local testing only. Production needs a real endpoint backed by the CollabiQ session; see [open question 2](#11-open-questions--decisions-needed).
+🔴 **The demo endpoint is fake.** `POST /api/auth` on the collab server trusts a `user` field in the body and looks it up in the SQLite `users` table ([`server/src/users-db.ts`](../server/src/users-db.ts)). It's there for local testing only. Production needs a real endpoint backed by the CollabiQ session; see [open question 2](#11-open-questions--decisions-needed).
 
 ### 4.4 Create the room context and export the hooks
 
