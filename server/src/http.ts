@@ -113,10 +113,10 @@ function knownUser(users: UsersDb, userId: unknown) {
  * The same, with `identifyUser`: an identity token with no permissions in it.
  * Each room's registry entry (see the admin API) decides what the user may do.
  */
-async function handleIdentify(req: IncomingMessage, res: ServerResponse, users: UsersDb) {
+async function handleIdentify(req: IncomingMessage, res: ServerResponse, { users, allowAnyUser }: HttpOptions) {
   const body = await readJson(req, MAX_AUTH_BODY_BYTES);
   const user =
-    config.allowAnyUser && body.info !== undefined ? anyUser(body) : knownUser(users, body.user);
+    allowAnyUser && body.info !== undefined ? anyUser(body) : knownUser(users, body.user);
   sendJson(req, res, 200, { token: await issueToken(user, null, user.roles) });
 }
 
@@ -128,8 +128,7 @@ async function requireAccess(
   req: IncomingMessage,
   room: string,
   need: Access,
-  rooms: RoomsDb,
-  adminSecret: string | null,
+  { rooms, users, allowAnyUser, adminSecret }: HttpOptions,
 ) {
   if (hasAdminSecret(req, adminSecret)) return;
   const match = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
@@ -141,6 +140,7 @@ async function requireAccess(
     if (err instanceof AuthError) throw new HttpError(401, err.reason);
     throw err;
   }
+  if (!allowAnyUser && !users.get(session.user.id)) throw new HttpError(401, "Unknown user");
   const access = session.perms
     ? resolveAccess(session.perms, room)
     : registryAccess(
@@ -175,7 +175,7 @@ async function handleStorage(
   }
   if (!ROOM_ID_RE.test(room)) throw new HttpError(400, "Invalid room id");
   const isImport = req.method === "POST";
-  await requireAccess(req, room, isImport ? "write" : "read", opts.rooms, opts.adminSecret);
+  await requireAccess(req, room, isImport ? "write" : "read", opts);
 
   if (!isImport) {
     // A room that is open already: read it as is, without a store round trip.
@@ -214,6 +214,8 @@ function handleMetrics(url: URL, instance: Hocuspocus, metrics: Metrics) {
 export interface HttpOptions {
   rooms: RoomsDb;
   users: UsersDb;
+  /** Accept users who are not in the users table. See `config.allowAnyUser`. */
+  allowAnyUser: boolean;
   metrics: Metrics;
   /** Bearer secret for the admin API; `null` turns it off. */
   adminSecret: string | null;
@@ -268,7 +270,7 @@ export function httpExtension(opts: HttpOptions): Extension {
             result = await handleRoomsRequest(request, url, matched.roomId, instance, opts.rooms);
           }
           sendJson(request, response, result.status, result.body);
-        } else if (route === "identify") await handleIdentify(request, response, opts.users);
+        } else if (route === "identify") await handleIdentify(request, response, opts);
         else await handleAuth(request, response, opts.users);
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;

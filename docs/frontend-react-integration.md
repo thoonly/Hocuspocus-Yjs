@@ -202,7 +202,7 @@ The token endpoint lives on **your** backend, not in the frontend. It checks the
 |---|---|---|
 | `alg` (header) | `HS256` | Shared secret with the collab server (`AUTH_SECRET`) |
 | `iss` | string | Must equal the server's configured issuer |
-| `sub` | string | User id. Shown to others as `user.id` |
+| `sub` | string | User id. Shown to others as `user.id`. Must be in the collab server's `users` table, or the connection is refused as `forbidden` |
 | `info` | `{ name: string, color: "#rrggbb" }` | Display name and colour. Colour must be 6-digit hex or the token is refused |
 | `perms` | `{ "<room or prefix-*>": ["room:read"] \| ["room:write"] }` | Scope the token to the requested room |
 | `roles` | `string[]` | Up to 8, each `^[a-z][a-z0-9-]{0,31}$`, e.g. `"approver"`. Used by server rules |
@@ -599,7 +599,7 @@ Full detail in the [README](../README.md#what-this-does-not-cover); this is the 
 - 🔴 **No offline persistence.** Edits made offline survive only while the tab is open.
 - 🔴 **Live storage isn't validated by the server.** Any writer can write anything under `storage`; only the demo to-do array has rules. Don't treat storage contents as trusted.
 - 🔴 **No comments, threads, notifications or mentions.**
-- 🔴 **No rate limiting.** Only size caps (events 16 KiB, presence 8 KiB, frames 2 MiB).
+- 🔴 **No rate limiting.** Only size caps (events 16 KiB, presence 8 KiB, frames 4 MiB).
 - 🟡 **First-load race.** Two writers opening an empty room at the same moment may both write `initialStorage`; one wins and anything already written into the other is lost. Not tested.
 - 🟡 **Offline clients and rules.** A client returning with a large batch that includes one rule-breaking edit loses the whole batch, editor text included. Not tested.
 - 🟡 **Access changes are not instant.** Permissions and roles change at the next reconnect (token lifetime 1 hour in the demo).

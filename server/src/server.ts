@@ -75,6 +75,8 @@ export interface CollabServerOptions {
   newRoomAccesses?: RoomAccesses;
   /** Swagger UI at /docs. Default: config.apiDocs. */
   apiDocs?: boolean;
+  /** Admit tokens for users who are not in the users table. Default: config.allowAnyUser. */
+  allowAnyUser?: boolean;
   /** Fill an empty users table with the demo users. Default: config.seedDemoUsers. */
   seedDemoUsers?: boolean;
 }
@@ -91,6 +93,7 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
   const rooms = openRoomsDb(db, opts.newRoomAccesses ?? config.newRoomAccesses);
   const users = openUsersDb(db, (opts.seedDemoUsers ?? config.seedDemoUsers) ? DEMO_USERS : []);
   const metrics = new Metrics();
+  const allowAnyUser = opts.allowAnyUser ?? config.allowAnyUser;
 
   return new Server<Ctx>({
     name: "collab-poc",
@@ -111,12 +114,15 @@ export function createCollabServer(opts: CollabServerOptions = {}) {
       httpExtension({
         rooms,
         users,
+        allowAnyUser,
         metrics,
         adminSecret: opts.adminSecret === undefined ? config.adminSecret : opts.adminSecret,
         apiDocs: opts.apiDocs ?? config.apiDocs,
       }),
       realtimeExtension({
         rooms,
+        users,
+        allowAnyUser,
         maxConnectionsPerRoom: opts.maxConnectionsPerRoom ?? config.maxConnectionsPerRoom,
         maxPresenceBytes: opts.maxPresenceBytes ?? config.maxPresenceBytes,
       }),

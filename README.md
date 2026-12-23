@@ -85,6 +85,11 @@ Users who can sign in are rows in the `users` table of the same SQLite file as t
 `NODE_ENV=production` or `SEED_DEMO_USERS=0`. There are no passwords, and no API for managing
 users yet: add or change them with SQL.
 
+A WebSocket connection (and the room storage endpoint) needs a valid token **and** a `sub` that is
+in this table, so your own token endpoint must add its users here. An unknown user is refused with
+`forbidden`. The check runs when a connection authenticates, so removing a user does not close
+connections already open. `ALLOW_ANY_USER=1` (never in production) turns the check off.
+
 ## API docs (Swagger)
 
 With the server running, open <http://localhost:1234/docs> for Swagger UI over every HTTP route.
@@ -366,7 +371,7 @@ stale shadow copy. The individual schema checks (length, unknown field, wrong ty
   throws `ReadOnlyError` before writing so the local copy can't silently diverge. Viewers can't run commands either.
 - Identity: clients can't claim to be someone else in presence or in broadcast events. Unknown
   awareness fields are dropped, and a user can't send presence updates for another user's client id.
-- Limits: events over 16 KiB are dropped; presence over 8 KiB is stripped down to the verified identity; WebSocket frames over 2 MiB close the socket.
+- Limits: events over 16 KiB are dropped; presence over 8 KiB is stripped down to the verified identity; WebSocket frames over 4 MiB close the socket.
 - Reconnect: the client re-fetches a token and re-syncs; stale presence is cleared while offline.
   (Checked manually by killing and restarting the server with the demo open.)
 - Live storage: nested trees sync; concurrent edits to different keys and concurrent list pushes both

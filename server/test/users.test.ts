@@ -5,7 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import Database from "better-sqlite3";
-import { verifyToken } from "../src/auth.ts";
+import { HocuspocusProvider } from "@hocuspocus/provider";
+import WebSocket from "ws";
+import * as Y from "yjs";
+import { issueToken, verifyToken } from "../src/auth.ts";
 import { createCollabServer } from "../src/server.ts";
 import { openUsersDb } from "../src/users-db.ts";
 
@@ -142,5 +145,60 @@ describe("users admin API", () => {
       if (before === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = before;
     }
+  });
+});
+
+describe("websocket authentication", () => {
+  /** "ok", or the reason the server gave for refusing the connection to demo-1. */
+  async function connect(token: string, allowAnyUser = false): Promise<string> {
+    const server = createCollabServer({
+      port: 0,
+      dbPath: ":memory:",
+      quiet: true,
+      stopOnSignals: false,
+      seedDemoUsers: true,
+      allowAnyUser,
+    });
+    await server.listen();
+    const provider = new HocuspocusProvider({
+      url: `ws://127.0.0.1:${server.address.port}`,
+      name: "demo-1",
+      document: new Y.Doc(),
+      token,
+      WebSocketPolyfill: WebSocket,
+    });
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("no answer to authentication")), 5000);
+        const done = (result: string) => {
+          clearTimeout(timer);
+          resolve(result);
+        };
+        provider.on("authenticated", () => done("ok"));
+        provider.on("authenticationFailed", ({ reason }: { reason: string }) => done(reason));
+      });
+    } finally {
+      provider.destroy();
+      await server.destroy();
+    }
+  }
+
+  const tokenFor = (id: string) =>
+    issueToken({ id, info: { name: id, color: "#112233" } }, { "demo-1": ["room:write"] });
+
+  it("admits a user who is in the table", async () => {
+    assert.equal(await connect(await tokenFor("alice")), "ok");
+  });
+
+  it("refuses a validly signed token for a user who is not", async () => {
+    assert.equal(await connect(await tokenFor("ghost")), "forbidden");
+  });
+
+  it("refuses a token that is not a valid JWT", async () => {
+    assert.equal(await connect("not-a-token"), "token-invalid");
+  });
+
+  it("admits an unknown user only when any user is allowed", async () => {
+    assert.equal(await connect(await tokenFor("ghost"), true), "ok");
   });
 });

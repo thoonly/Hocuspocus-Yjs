@@ -13,6 +13,7 @@ import { CommandError } from "./rules/commands.ts";
 import { MAX_ROOM_NAME_LENGTH, type RoomsDb, registryAccess } from "./rooms-db.ts";
 import { GuardRunner } from "./rules/guard.ts";
 import { rulesFor } from "./rules/index.ts";
+import type { UsersDb } from "./users-db.ts";
 
 /** Per-connection context, filled in by `onAuthenticate`. */
 export interface Ctx {
@@ -97,6 +98,9 @@ async function runCommand(
 
 export interface RealtimeOptions {
   rooms: RoomsDb;
+  users: UsersDb;
+  /** Admit a valid token whose user is not in the users table. See `config.allowAnyUser`. */
+  allowAnyUser: boolean;
   /** Connections one room accepts before refusing more with `room-full`. 0 = no limit. */
   maxConnectionsPerRoom: number;
   /** Largest presence passed on to others, in bytes. */
@@ -105,13 +109,15 @@ export interface RealtimeOptions {
 
 /**
  * The Liveblocks-like behaviour, as a Hocuspocus extension:
- *  - onAuthenticate        verify the token, decide access (token or room registry), room cap
+ *  - onAuthenticate        verify the token and its user, decide access (token or room registry), room cap
  *  - beforeSync            room rules: reject client updates that break them (see rules/)
  *  - beforeHandleAwareness stamp verified identity onto presence, block spoofing
  *  - onStateless           authorize + relay broadcast events; run server-side commands
  */
 export function realtimeExtension({
   rooms,
+  users,
+  allowAnyUser,
   maxConnectionsPerRoom,
   maxPresenceBytes,
 }: RealtimeOptions): Extension<Ctx> {
@@ -122,6 +128,8 @@ export function realtimeExtension({
 
     async onAuthenticate({ token, documentName, connectionConfig, instance }) {
       const session = await verifyToken(token);
+      // A valid signature is not enough: the user must still be in the database.
+      if (!allowAnyUser && !users.get(session.user.id)) throw new AuthError("forbidden");
       if (
         documentName.length === 0 ||
         documentName.length > MAX_ROOM_NAME_LENGTH ||
